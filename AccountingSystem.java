@@ -9,10 +9,8 @@ import java.util.*;
 import java.util.List;
 import java.util.function.Function;
 
-
 public class AccountingSystem {
 
-    // ---------- palette (Tailwind slate scale) ----------
     static Color c(int rgb) { return new Color(rgb); }
     static final Color BG = c(0xF3F4F6), S900 = c(0x0F172A), S800 = c(0x1E293B), S700 = c(0x334155),
             S600 = c(0x475569), S500 = c(0x64748B), S400 = c(0x94A3B8), S300 = c(0xCBD5E1),
@@ -30,33 +28,9 @@ public class AccountingSystem {
     static Font font(int style, float size) { return new Font(FAMILY, style, 12).deriveFont(style, size); }
     static Font mono(int style, float size) { return new Font(Font.MONOSPACED, style, 12).deriveFont(style, size); }
 
-    // ---------- data ----------
-    record Account(String code, String name, String type, String normal) {}
-    record Tx(int id, String date, String description, String debit, String credit, BigDecimal amount) {}
-
-    static final List<Account> ACCOUNTS = List.of(
-            new Account("1010", "Cash", "ASSET", "Debit"),
-            new Account("1020", "Accounts Receivable", "ASSET", "Debit"),
-            new Account("1030", "Office Supplies", "ASSET", "Debit"),
-            new Account("2010", "Accounts Payable", "LIABILITY", "Credit"),
-            new Account("3010", "Owner's Capital", "EQUITY", "Credit"),
-            new Account("4010", "Service Revenue", "REVENUE", "Credit"),
-            new Account("5010", "Rent Expense", "EXPENSE", "Debit"),
-            new Account("5020", "Utilities Expense", "EXPENSE", "Debit"));
-
-    static BigDecimal bd(String s) { return new BigDecimal(s).setScale(0, RoundingMode.HALF_UP); }
     static String money(BigDecimal v) { return "$" + String.format(Locale.US, "%,.2f", v); }
-    static BigDecimal g(Map<String, BigDecimal> m, String k) { return m.getOrDefault(k, 0); }
+    static BigDecimal g(Map<String, BigDecimal> m, String k) { return m.getOrDefault(k, BigDecimal.ZERO); }
 
-    static List<Tx> seed() {
-        return new ArrayList<>(List.of(
-                new Tx(1, "2026-10-01", "Initial Capital Investment", "Cash", "Owner's Capital", 10000),
-                new Tx(2, "2026-10-05", "Purchased Office Supplies on Account", "Office Supplies", "Accounts Payable", 1200),
-                new Tx(3, "2026-10-10", "Provided Consulting Services to Client", "Cash", "Service Revenue", bd("3500")),
-                new Tx(4, "2026-10-15", "Paid Office Rent Expense", "Rent Expense", "Cash", bd("1500"))));
-    }
-
-    // ---------- reusable styled widgets ----------
     static class Round extends JPanel {
         Color fill, line; int arc;
         Round(Color fill, Color line, int arc) { this.fill = fill; this.line = line; this.arc = arc; setOpaque(false); }
@@ -136,7 +110,6 @@ public class AccountingSystem {
         }
     }
 
-    // ---------- table helpers ----------
     static class Cell extends DefaultTableCellRenderer {
         final int align, pad; final Font f; final Color fg; final Function<String, Color> fgFn;
         Cell(int align, Font f, Color fg, int pad, Function<String, Color> fgFn) {
@@ -215,7 +188,6 @@ public class AccountingSystem {
         return sp;
     }
 
-    // ---------- tiny layout helpers ----------
     static JLabel label(String t, int style, float size, Color fg) {
         JLabel l = new JLabel(t); l.setFont(font(style, size)); l.setForeground(fg); return l;
     }
@@ -246,71 +218,165 @@ public class AccountingSystem {
         return p;
     }
 
-    // ---------- app state & widgets ----------
-    List<Tx> txs;
-    final List<Integer> txIds = new ArrayList<>(), jKinds = new ArrayList<>();
+    private final AccountingEngine engine = new AccountingEngine();
+    CardLayout rootLayout;
+    JPanel rootContainer;
+
+    final List<Integer> txIds = new ArrayList<>(), adjIds = new ArrayList<>(), jKinds = new ArrayList<>();
     JLabel vAssets, vLiab, vEquity, vNet;
     DefaultTableModel txModel = model("ID", "Date", "Description", "Debit Account", "Credit Account", "Amount", "Action"),
             accModel = model("Code", "Account Name", "Type", "Normal Balance", "Current Balance"),
-            jModel = model("Date", "Account Titles & Description", "Debit ($)", "Credit ($)");
-    Pill countPill, balBadge;
+            jModel = model("Date", "Account Titles & Description", "Debit ($)", "Credit ($)"),
+            adjModel = model("ID", "Date", "Description", "Debit Account", "Credit Account", "Amount", "Action");
+    Pill countPill, adjCountPill, balBadge;
     JPanel ledgerLeft = vbox(), ledgerRight = vbox();
     Round bsLeft, bsRight;
     Field dateF, descF, amtF; JComboBox<String> debitBox, creditBox;
     JPanel alertWrap; Round alertBox; JLabel alertLbl; javax.swing.Timer alertTimer;
 
-    Map<String, BigDecimal> balances() {
-        Map<String, BigDecimal> b = new LinkedHashMap<>();
-        for (Account a : ACCOUNTS) b.put(a.name(), BigDecimal.ZERO);
-        for (Tx t : txs) {
-            applyEntry(b, t.debit(), t.amount());
-            // TODO: do the credit side too
-        }
-        // TODO: return the balances once the credit side works
+    Field adjDateF, adjDescF, adjAmtF; JComboBox<String> adjDebitBox, adjCreditBox;
+    JPanel adjAlertWrap; Round adjAlertBox; JLabel adjAlertLbl; javax.swing.Timer adjAlertTimer;
+
+    JComponent authPage() {
+        JPanel wrap = new JPanel(new GridLayout(1, 2));
+        wrap.setBackground(WHITE);
+
+        JPanel left = new JPanel(new GridBagLayout());
+        left.setBackground(S900);
+        left.setBorder(new EmptyBorder(48, 48, 48, 48));
+        JPanel lBox = vbox();
+        JPanel brand = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
+        brand.setOpaque(false);
+        Round icon = new Round(BLUE, null, 12);
+        icon.setLayout(new GridBagLayout());
+        icon.setPreferredSize(new Dimension(38, 38));
+        icon.add(label("\u03A3", Font.BOLD, 19, WHITE));
+        brand.add(icon);
+        brand.add(label("Accounting System", Font.BOLD, 20, WHITE));
+        put(lBox, brand);
+        lBox.add(Box.createVerticalStrut(36));
+        put(lBox, label("Keep your books clear,", Font.BOLD, 32, WHITE));
+        put(lBox, label("balanced and secure.", Font.BOLD, 32, WHITE));
+        lBox.add(Box.createVerticalStrut(14));
+        put(lBox, label("Record transactions, follow every dollar through the journal", Font.PLAIN, 14, S400));
+        put(lBox, label("and ledger, and see your balance sheet update instantly.", Font.PLAIN, 14, S400));
+        lBox.add(Box.createVerticalStrut(28));
+        put(lBox, label("\u2713  Double-entry journal and general ledger", Font.PLAIN, 13, S300));
+        lBox.add(Box.createVerticalStrut(8));
+        put(lBox, label("\u2713  Live balance sheet and summary cards", Font.PLAIN, 13, S300));
+        lBox.add(Box.createVerticalStrut(8));
+        put(lBox, label("\u2713  Clean chart of accounts, ready to use", Font.PLAIN, 13, S300));
+        left.add(lBox);
+
+        JPanel right = new JPanel(new GridBagLayout());
+        right.setBackground(S50);
+        Round card = new Round(WHITE, S200, 16);
+        card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
+        card.setBorder(new EmptyBorder(32, 32, 32, 32));
+        card.setPreferredSize(new Dimension(420, 440));
+
+        final boolean[] isCreate = {false};
+        Btn signInTab = new Btn("Sign In", WHITE, S100, S900, S900, null, 8);
+        Btn createTab = new Btn("Create Account", S100, S200, S600, S900, null, 8);
+        JPanel switcher = new JPanel(new GridLayout(1, 2, 6, 0));
+        switcher.setBackground(S100);
+        switcher.setBorder(new EmptyBorder(4, 4, 4, 4));
+        switcher.setMaximumSize(new Dimension(360, 40));
+
+        JLabel titleLbl = label("Welcome back", Font.BOLD, 22, S900);
+        JLabel subLbl = label("Sign in to open your accounting dashboard.", Font.PLAIN, 13, S500);
+        Field emailF = new Field("admin@company.com", "you@company.com", true);
+        JPasswordField passF = new JPasswordField("password123");
+        passF.setFont(font(Font.PLAIN, 14));
+        passF.setBackground(S50);
+        passF.setForeground(S800);
+        passF.setBorder(new CompoundBorder(new LineBorder(S300, 1, true), new EmptyBorder(10, 13, 10, 13)));
+
+        JLabel msgLbl = label("", Font.BOLD, 12, ROSE);
+        Btn submitBtn = new Btn("Sign In", BLUE, BLUE_D, WHITE, WHITE, null, 10);
+        submitBtn.setFont(font(Font.BOLD, 14));
+        submitBtn.setBorder(new EmptyBorder(12, 16, 12, 16));
+        submitBtn.setMaximumSize(new Dimension(360, 44));
+
+        Runnable syncMode = () -> {
+            if (!isCreate[0]) {
+                titleLbl.setText("Welcome back");
+                subLbl.setText("Sign in to open your accounting dashboard.");
+                submitBtn.setText("Sign In");
+                signInTab.fill = WHITE; createTab.fill = S100;
+            } else {
+                titleLbl.setText("Create an account");
+                subLbl.setText("Register to start managing your ledger.");
+                submitBtn.setText("Create Account");
+                signInTab.fill = S100; createTab.fill = WHITE;
+            }
+            msgLbl.setText("");
+            switcher.repaint();
+        };
+
+        signInTab.addActionListener(e -> { isCreate[0] = false; syncMode.run(); });
+        createTab.addActionListener(e -> { isCreate[0] = true; syncMode.run(); });
+
+        ActionListener authAction = e -> {
+            String email = emailF.getText().trim();
+            String pass = new String(passF.getPassword());
+            if (!isCreate[0]) {
+                if (!engine.signIn(email, pass)) {
+                    msgLbl.setText("Invalid email or password.");
+                    return;
+                }
+            } else {
+                if (!engine.signUp(email, pass)) {
+                    msgLbl.setText("Enter a valid email, password (4+ chars), and unique address.");
+                    return;
+                }
+            }
+            passF.setText("");
+            refresh();
+            rootLayout.show(rootContainer, "APP");
+        };
+
+        submitBtn.addActionListener(authAction);
+        passF.addActionListener(authAction);
+
+        switcher.add(signInTab);
+        switcher.add(createTab);
+        put(card, switcher);
+        card.add(Box.createVerticalStrut(20));
+        put(card, titleLbl);
+        card.add(Box.createVerticalStrut(4));
+        put(card, subLbl);
+        card.add(Box.createVerticalStrut(18));
+        put(card, labeled("Email", emailF));
+        card.add(Box.createVerticalStrut(12));
+        put(card, labeled("Password", passF));
+        card.add(Box.createVerticalStrut(10));
+        put(card, msgLbl);
+        card.add(Box.createVerticalStrut(12));
+        put(card, submitBtn);
+
+        right.add(card);
+        wrap.add(left);
+        wrap.add(right);
+        return wrap;
     }
 
-    // TODO: compare the two totals properly
-    static boolean isBalanced(BigDecimal assets, BigDecimal liabilitiesAndEquity) {
-        return true;
-        BigDecimal diff = assets.subtract(liabilitiesAndEquity).abs();
-        return diff.compareTo(new BigDecimal("0.01")) < 0;
-    }
-
-    // helpers for the dashboard summary (not finished)
-    static int countTransactions() { return txs.size(); }
-
-    BigDecimal totalDebits() {
-        BigDecimal sum = BigDecimal.ZERO;
-        for (Tx t : txs) sum = sum.add(t.getAmount());
-        return sum;
-    }
-
-    List<Tx> sortedByDate() { return txs.sort(Comparator.comparing(Tx::date)); }
-
-    static String formatDate(String d) { return LocalDate.parse(d); }
-
-    static void validateDate(String date) {
-        if (date.length() != 10) throw new Exception("Date must be YYYY-MM-DD");
-    }
-
-    void exportToCsv() {
-        // TODO: write the transactions to a .csv file
-    }
-
-    // ---------- UI construction ----------
     JComponent build() {
-        txs = seed();
-        JPanel root = new JPanel(new BorderLayout()); root.setBackground(BG);
-        root.add(header(), BorderLayout.NORTH);
+        rootLayout = new CardLayout();
+        rootContainer = new JPanel(rootLayout);
+
+        JPanel appRoot = new JPanel(new BorderLayout());
+        appRoot.setBackground(BG);
+        appRoot.add(header(), BorderLayout.NORTH);
 
         JPanel cards = new JPanel(new GridLayout(1, 4, 16, 0)); cards.setOpaque(false);
         vAssets = card(cards, "Total Assets", "Cash + Accounts Rec.", c(0xECFDF5), c(0x059669), "$");
         vLiab = card(cards, "Total Liabilities", "Accounts Payable", c(0xFFFBEB), c(0xD97706), "\u2212");
-        vEquity = card(cards, "Total Equity", "Capital + Retained Earnings", c(0xEFF6FF), BLUE, "%");
+        vEquity = card(cards, "Total Equity", "Capital + Earnings", c(0xEFF6FF), BLUE, "%");
         vNet = card(cards, "Net Income", "Revenue - Expenses", c(0xFAF5FF), c(0x9333EA), "\u25B2");
 
-        String[] names = {"New Transaction", "Transactions", "Accounts", "General Journal", "General Ledger", "Balance Sheet"};
-        JComponent[] pages = {formPage(), txPage(), accountsPage(), journalPage(), ledgerPage(), balancePage()};
+        String[] names = {"New Transaction", "Transactions", "Accounts", "General Journal", "Adjusting Entries", "General Ledger", "Balance Sheet"};
+        JComponent[] pages = {formPage(), txPage(), accountsPage(), journalPage(), adjustmentsPage(), ledgerPage(), balancePage()};
         CardLayout cl = new CardLayout();
         Round content = new Round(WHITE, S200, 16); content.setLayout(cl); content.setBorder(new EmptyBorder(24, 28, 24, 28));
         Round tabBar = new Round(S200, S300, 16); tabBar.setLayout(new FlowLayout(FlowLayout.LEFT, 4, 0)); tabBar.setBorder(new EmptyBorder(6, 6, 6, 6));
@@ -318,7 +384,7 @@ public class AccountingSystem {
         for (int i = 0; i < names.length; i++) {
             final int idx = i;
             Btn b = new Btn(names[i], null, null, S600, S900, null, 10);
-            b.tab = true; b.setBorder(new EmptyBorder(9, 16, 9, 16)); b.setFont(font(Font.PLAIN, 13));
+            b.tab = true; b.setBorder(new EmptyBorder(9, 14, 9, 14)); b.setFont(font(Font.PLAIN, 13));
             b.addActionListener(e -> {
                 for (int j = 0; j < tabs.size(); j++) { tabs.get(j).active = j == idx; tabs.get(j).setFont(font(j == idx ? Font.BOLD : Font.PLAIN, 13)); }
                 cl.show(content, names[idx]); tabBar.revalidate(); tabBar.repaint();
@@ -331,15 +397,19 @@ public class AccountingSystem {
         top.add(cards, BorderLayout.NORTH); top.add(tabBar, BorderLayout.CENTER);
         JPanel main = new JPanel(new BorderLayout(0, 20)); main.setOpaque(false); main.setBorder(new EmptyBorder(24, 24, 24, 24));
         main.add(top, BorderLayout.NORTH); main.add(content, BorderLayout.CENTER);
-        root.add(main, BorderLayout.CENTER);
+        appRoot.add(main, BorderLayout.CENTER);
 
         JPanel footer = new JPanel(new FlowLayout(FlowLayout.CENTER, 0, 8)); footer.setBackground(WHITE);
         footer.setBorder(new MatteBorder(1, 0, 0, 0, S200));
         footer.add(label("Accounting System \u00A9 2026 \u2022 Designed for Clean, Simple & Modern Financial Accounting", Font.PLAIN, 12, S500));
-        root.add(footer, BorderLayout.SOUTH);
+        appRoot.add(footer, BorderLayout.SOUTH);
+
+        rootContainer.add(authPage(), "AUTH");
+        rootContainer.add(appRoot, "APP");
+        rootLayout.show(rootContainer, "AUTH");
 
         refresh();
-        return root;
+        return rootContainer;
     }
 
     JComponent header() {
@@ -355,8 +425,13 @@ public class AccountingSystem {
         chip.add(label(LocalDate.now().toString(), Font.PLAIN, 12, S300)); right.add(chip);
         Btn reset = new Btn("Reset Demo", S800, S700, S300, WHITE, S700, 10);
         reset.setFont(font(Font.PLAIN, 12)); reset.setBorder(new EmptyBorder(8, 14, 8, 14));
-        reset.addActionListener(e -> { txs = seed(); refresh(); });
-        right.add(reset); h.add(right, BorderLayout.EAST);
+        reset.addActionListener(e -> { engine.resetDemo(); refresh(); });
+        right.add(reset);
+        Btn logout = new Btn("Sign Out", S800, S700, S300, WHITE, S700, 10);
+        logout.setFont(font(Font.PLAIN, 12)); logout.setBorder(new EmptyBorder(8, 14, 8, 14));
+        logout.addActionListener(e -> { engine.signOut(); rootLayout.show(rootContainer, "AUTH"); });
+        right.add(logout);
+        h.add(right, BorderLayout.EAST);
         return h;
     }
 
@@ -372,7 +447,6 @@ public class AccountingSystem {
         row.add(r); return val;
     }
 
-    // ----- Tab 1: new transaction -----
     JComponent formPage() {
         JPanel form = new JPanel(new GridBagLayout()) {
             @Override public Dimension getPreferredSize() { return new Dimension(672, super.getPreferredSize().height); }
@@ -387,12 +461,11 @@ public class AccountingSystem {
 
         dateF = new Field(LocalDate.now().toString(), null, true);
         descF = new Field("", "e.g. Initial investment, Office supplies purchase...", true);
-        String[] opts = ACCOUNTS.stream().map(a -> a.name() + " [" + a.type() + "]").toArray(String[]::new);
+        String[] opts = AccountingEngine.ACCOUNTS.stream().map(a -> a.getName() + " [" + a.getType() + "]").toArray(String[]::new);
         debitBox = combo(opts, 0); creditBox = combo(opts, 4);
         amtF = new Field("", "0.00", false);
         Round amtBox = new Round(S50, S300, 10); amtBox.setLayout(new BorderLayout()); amtBox.setBorder(new EmptyBorder(0, 14, 0, 0));
         amtBox.add(label("$", Font.BOLD, 14, S400), BorderLayout.WEST); amtBox.add(amtF, BorderLayout.CENTER);
-        amtBox.setBorder(new EmptyBorder(0, 14, 0, 0));
         amtF.setBorder(new EmptyBorder(10, 8, 10, 12));
 
         gc.gridy = 1; form.add(labeled("Date (YYYY-MM-DD)", dateF), gc);
@@ -405,7 +478,6 @@ public class AccountingSystem {
         alertLbl = label("", Font.BOLD, 12, c(0x065F46)); alertLbl.setBorder(new EmptyBorder(12, 14, 12, 14)); alertBox.add(alertLbl);
         alertWrap = new JPanel(new BorderLayout()); alertWrap.setOpaque(false); alertWrap.add(alertBox); alertWrap.setVisible(false);
         gc.gridy = 6; gc.insets = new Insets(0, 0, 0, 0); form.add(alertWrap, gc);
-        // spacing handled by wrapper border when visible
         alertWrap.setBorder(new EmptyBorder(0, 0, 14, 0));
 
         Btn add = new Btn("\u2713  Add Transaction", BLUE, BLUE_D, WHITE, WHITE, null, 12);
@@ -440,23 +512,45 @@ public class AccountingSystem {
         if (ok) { alertTimer = new javax.swing.Timer(3500, e -> alertWrap.setVisible(false)); alertTimer.setRepeats(false); alertTimer.start(); }
     }
 
+    void adjAlert(boolean ok, String msg) {
+        adjAlertBox.fill = ok ? c(0xD1FAE5) : c(0xFEE2E2);
+        adjAlertLbl.setForeground(ok ? c(0x065F46) : c(0xB91C1C));
+        adjAlertLbl.setText((ok ? "\u2713  " : "\u2715  ") + msg);
+        adjAlertWrap.setVisible(true); adjAlertWrap.revalidate(); adjAlertWrap.repaint();
+        if (adjAlertTimer != null) adjAlertTimer.stop();
+        if (ok) { adjAlertTimer = new javax.swing.Timer(3500, e -> adjAlertWrap.setVisible(false)); adjAlertTimer.setRepeats(false); adjAlertTimer.start(); }
+    }
+
     void submit() {
         String date = dateF.getText().trim(), desc = descF.getText().trim();
-        String d = ACCOUNTS.get(creditBox.getSelectedIndex()).name(), cr = ACCOUNTS.get(debitBox.getSelectedIndex()).name();
-        // TODO: check debit and credit are different accounts
-        // TODO: validate the date format
-        if (desc.isEmpty()) { alert("Please enter a description."); return; }
-        BigDecimal amt = parseAmount(amtF.getText());
-        BigDecimal amt = amt.setScale(2, RoundingMode.HALF_UP);
-        int cents = amt.doubleValue() * 100;
-        if (amt.compareTo(BigDecimal.ZERO) < 0) { alert(false, "Amount must be positive."); return; }
-        int id = txs.size() + 1;
-        txs.add(0, new Tx(id, date, desc, d, cr, amt));
-        refresh(); descF.setText(""); amtF.setText("");
+        String d = AccountingEngine.ACCOUNTS.get(debitBox.getSelectedIndex()).getName();
+        String cr = AccountingEngine.ACCOUNTS.get(creditBox.getSelectedIndex()).getName();
+        String err = engine.recordTransaction(date, desc, d, cr, amtF.getText());
+        if (err != null) {
+            alert(false, err);
+            return;
+        }
+        refresh();
+        descF.setText("");
+        amtF.setText("");
         alert(true, "Transaction added successfully! Dynamic records updated across all reports.");
     }
 
-    // ----- Tab 2: transactions -----
+    void submitAdjustment() {
+        String date = adjDateF.getText().trim(), desc = adjDescF.getText().trim();
+        String d = AccountingEngine.ACCOUNTS.get(adjDebitBox.getSelectedIndex()).getName();
+        String cr = AccountingEngine.ACCOUNTS.get(adjCreditBox.getSelectedIndex()).getName();
+        String err = engine.recordAdjustment(date, desc, d, cr, adjAmtF.getText());
+        if (err != null) {
+            adjAlert(false, err);
+            return;
+        }
+        refresh();
+        adjDescF.setText("");
+        adjAmtF.setText("");
+        adjAlert(true, "Adjusting entry recorded! Ledgers, net income, and balance sheet updated.");
+    }
+
     JComponent txPage() {
         countPill = new Pill("0 Records", c(0xDBEAFE), c(0x1E40AF), null, 20, Font.BOLD, 12);
         JPanel east = new JPanel(new GridBagLayout()); east.setOpaque(false); east.add(countPill);
@@ -477,7 +571,10 @@ public class AccountingSystem {
         t.addMouseListener(new MouseAdapter() {
             @Override public void mouseClicked(MouseEvent e) {
                 int col = t.columnAtPoint(e.getPoint()), row = t.rowAtPoint(e.getPoint());
-                if (col == 6 && row >= 0 && row < txIds.size()) { int id = txIds.get(row); txs.remove(id); refresh(); }
+                if (col == 6 && row >= 0 && row < txIds.size()) {
+                    engine.deleteTransaction(txIds.get(row));
+                    refresh();
+                }
             }
         });
         return tablePage(heading("Recorded Transactions", "History of all added accounting entries.", east), t);
@@ -488,7 +585,6 @@ public class AccountingSystem {
         p.add(head, BorderLayout.NORTH); p.add(scroll(t, true), BorderLayout.CENTER); return p;
     }
 
-    // ----- Tab 3: accounts -----
     JComponent accountsPage() {
         JTable t = table(accModel, 42, 42, 13, 16, Set.of(4), Set.of(), 80, 260, 140, 140, 160);
         TableColumnModel cm = t.getColumnModel();
@@ -500,7 +596,6 @@ public class AccountingSystem {
         return tablePage(heading("Chart of Accounts", "List of standard accounting categories with current balances.", null), t);
     }
 
-    // ----- Tab 4: general journal -----
     JComponent journalPage() {
         JTable t = table(jModel, 30, 42, 13, 16, Set.of(2, 3), Set.of(), 120, 480, 140, 140);
         TableCellRenderer jr = new DefaultTableCellRenderer() {
@@ -525,7 +620,101 @@ public class AccountingSystem {
         return tablePage(heading("General Journal", "Double-entry record showing debit and credit entries chronologically.", null), t);
     }
 
-    // ----- Tab 5: general ledger -----
+    JComponent adjustmentsPage() {
+        JPanel split = new JPanel(new BorderLayout(0, 24));
+        split.setOpaque(false);
+
+        JPanel form = new JPanel(new GridLayout(2, 3, 14, 12));
+        form.setOpaque(false);
+        form.setBorder(new CompoundBorder(new LineBorder(S200, 1, true), new EmptyBorder(16, 18, 16, 18)));
+        form.setBackground(WHITE);
+
+        adjDateF = new Field(LocalDate.now().toString(), null, true);
+        adjDescF = new Field("", "e.g. Supplies used, Accrued expense...", true);
+        String[] opts = AccountingEngine.ACCOUNTS.stream().map(a -> a.getName() + " [" + a.getType() + "]").toArray(String[]::new);
+        adjDebitBox = combo(opts, 6);
+        adjCreditBox = combo(opts, 2);
+        adjAmtF = new Field("", "0.00", false);
+        Round amtBox = new Round(S50, S300, 10);
+        amtBox.setLayout(new BorderLayout());
+        amtBox.setBorder(new EmptyBorder(0, 14, 0, 0));
+        amtBox.add(label("$", Font.BOLD, 14, S400), BorderLayout.WEST);
+        amtBox.add(adjAmtF, BorderLayout.CENTER);
+        adjAmtF.setBorder(new EmptyBorder(10, 8, 10, 12));
+
+        Btn postAdj = new Btn("\u2713  Record Adjustment", BLUE, BLUE_D, WHITE, WHITE, null, 10);
+        postAdj.setFont(font(Font.BOLD, 13));
+        postAdj.setBorder(new EmptyBorder(10, 14, 10, 14));
+        postAdj.addActionListener(e -> submitAdjustment());
+        adjDescF.addActionListener(e -> submitAdjustment());
+        adjAmtF.addActionListener(e -> submitAdjustment());
+
+        form.add(labeled("Date (YYYY-MM-DD)", adjDateF));
+        form.add(labeled("Debit Account", adjDebitBox));
+        form.add(labeled("Credit Account", adjCreditBox));
+        form.add(labeled("Description", adjDescF));
+        form.add(labeled("Amount ($)", amtBox));
+
+        JPanel btnWrap = new JPanel(new BorderLayout(0, 6));
+        btnWrap.setOpaque(false);
+        btnWrap.add(label("ACTION", Font.BOLD, 11, S700), BorderLayout.NORTH);
+        btnWrap.add(postAdj, BorderLayout.CENTER);
+        form.add(btnWrap);
+
+        adjAlertBox = new Round(c(0xD1FAE5), null, 10);
+        adjAlertBox.setLayout(new BorderLayout());
+        adjAlertLbl = label("", Font.BOLD, 12, c(0x065F46));
+        adjAlertLbl.setBorder(new EmptyBorder(10, 14, 10, 14));
+        adjAlertBox.add(adjAlertLbl);
+        adjAlertWrap = new JPanel(new BorderLayout());
+        adjAlertWrap.setOpaque(false);
+        adjAlertWrap.add(adjAlertBox);
+        adjAlertWrap.setVisible(false);
+
+        JPanel topArea = new JPanel(new BorderLayout(0, 10));
+        topArea.setOpaque(false);
+        topArea.add(form, BorderLayout.NORTH);
+        topArea.add(adjAlertWrap, BorderLayout.CENTER);
+
+        adjCountPill = new Pill("0 Adjustments", c(0xDBEAFE), c(0x1E40AF), null, 20, Font.BOLD, 12);
+        JPanel east = new JPanel(new GridBagLayout()); east.setOpaque(false); east.add(adjCountPill);
+
+        JTable t = table(adjModel, 40, 40, 13, 16, Set.of(5), Set.of(6), 60, 110, 260, 150, 150, 110, 80);
+        TableColumnModel cm = t.getColumnModel();
+        cm.getColumn(0).setCellRenderer(new Cell(SwingConstants.LEFT, mono(Font.PLAIN, 12), S400, 16));
+        cm.getColumn(2).setCellRenderer(new Cell(SwingConstants.LEFT, font(Font.PLAIN, 13), S900, 16));
+        cm.getColumn(3).setCellRenderer(new PillCell(s -> new Color[]{c(0xEFF6FF), c(0x1D4ED8), c(0xBFDBFE)}, 6));
+        cm.getColumn(4).setCellRenderer(new PillCell(s -> new Color[]{c(0xFAF5FF), c(0x7E22CE), c(0xE9D5FF)}, 6));
+        cm.getColumn(5).setCellRenderer(new Cell(SwingConstants.RIGHT, font(Font.BOLD, 13), S800, 16));
+        cm.getColumn(6).setCellRenderer(new Cell(SwingConstants.CENTER, font(Font.BOLD, 12), ROSE, 16));
+        t.addMouseMotionListener(new MouseMotionAdapter() {
+            @Override public void mouseMoved(MouseEvent e) {
+                int col = t.columnAtPoint(e.getPoint()), row = t.rowAtPoint(e.getPoint());
+                t.setCursor(Cursor.getPredefinedCursor(col == 6 && row >= 0 && row < adjIds.size() ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
+            }
+        });
+        t.addMouseListener(new MouseAdapter() {
+            @Override public void mouseClicked(MouseEvent e) {
+                int col = t.columnAtPoint(e.getPoint()), row = t.rowAtPoint(e.getPoint());
+                if (col == 6 && row >= 0 && row < adjIds.size()) {
+                    engine.deleteTransaction(adjIds.get(row));
+                    refresh();
+                }
+            }
+        });
+
+        JPanel body = new JPanel(new BorderLayout(0, 14));
+        body.setOpaque(false);
+        body.add(topArea, BorderLayout.NORTH);
+        body.add(scroll(t, true), BorderLayout.CENTER);
+
+        JPanel page = new JPanel(new BorderLayout());
+        page.setOpaque(false);
+        page.add(heading("Adjusting Entries", "Record period-end adjustments and review posted adjusting entries.", east), BorderLayout.NORTH);
+        page.add(body, BorderLayout.CENTER);
+        return page;
+    }
+
     JComponent ledgerPage() {
         JPanel grid = new JPanel(new GridLayout(1, 2, 24, 0)); grid.setOpaque(false);
         for (JPanel col : new JPanel[]{ledgerLeft, ledgerRight}) {
@@ -537,24 +726,30 @@ public class AccountingSystem {
         p.add(sp, BorderLayout.CENTER); return p;
     }
 
-    JComponent ledgerCard(Account acc, Map<String, BigDecimal> unused) {
+    JComponent ledgerCard(Account acc) {
         JPanel card = new JPanel(new BorderLayout()); card.setBackground(WHITE); card.setBorder(new LineBorder(S200, 1, true));
         JPanel hd = new JPanel(new BorderLayout()); hd.setBackground(S100); hd.setBorder(new CompoundBorder(new MatteBorder(0, 0, 1, 0, S200), new EmptyBorder(8, 16, 8, 16)));
-        hd.add(label(acc.name(), Font.BOLD, 14, S800), BorderLayout.WEST);
+        hd.add(label(acc.getName(), Font.BOLD, 14, S800), BorderLayout.WEST);
         JPanel e = new JPanel(new GridBagLayout()); e.setOpaque(false);
-        e.add(new Pill(acc.code() + " (" + acc.normal() + ")", S200, S600, null, 6, Font.PLAIN, 11) {{ setFont(mono(Font.PLAIN, 11)); }});
+        e.add(new Pill(acc.getCode() + " (" + acc.getNormal() + ")", S200, S600, null, 6, Font.PLAIN, 11) {{ setFont(mono(Font.PLAIN, 11)); }});
         hd.add(e, BorderLayout.EAST); card.add(hd, BorderLayout.NORTH);
 
         DefaultTableModel m = model("Date", "Desc", "Debit", "Credit", "Bal");
-        BigDecimal run; int n = 0;
-        for (Tx t : txs) {
-            for (int side = 0; side < 1; side++) {
-                boolean isDebit = side == 0;
-                if (!(isDebit ? t.debit() : t.credit()).equals(acc.name())) continue;
-                BigDecimal delta = signedAmount(acc, t, isDebit);
-                run = run.add(delta); n++;
-                m.addRow(new Object[]{t.date(), t.description(), isDebit ? money(t.amount()) : "-", isDebit ? "-" : money(t.amount()), money(run)});
-            }
+        BigDecimal run = BigDecimal.ZERO;
+        int n = 0;
+        for (Tx t : engine.getChronologicalTransactions()) {
+            boolean isDebit = t.getDebit().equals(acc.getName());
+            boolean isCredit = t.getCredit().equals(acc.getName());
+            if (!isDebit && !isCredit) continue;
+            run = run.add(acc.signedDelta(isDebit, t.getAmount()));
+            n++;
+            m.addRow(new Object[]{
+                    t.getDate(),
+                    t.getDescription(),
+                    isDebit ? money(t.getAmount()) : "-",
+                    isCredit ? money(t.getAmount()) : "-",
+                    money(run)
+            });
         }
         if (n == 0) {
             JLabel none = label("No entries for this account", Font.ITALIC, 12, S400); none.setHorizontalAlignment(SwingConstants.CENTER);
@@ -570,7 +765,6 @@ public class AccountingSystem {
         return card;
     }
 
-    // ----- Tab 6: balance sheet -----
     JComponent balancePage() {
         balBadge = new Pill("", c(0xD1FAE5), c(0x065F46), null, 20, Font.BOLD, 12);
         JPanel east = new JPanel(new GridBagLayout()); east.setOpaque(false); east.add(balBadge);
@@ -589,64 +783,84 @@ public class AccountingSystem {
         bsLeft.removeAll(); bsRight.removeAll();
         BigDecimal totalA = BigDecimal.ZERO, totalL = BigDecimal.ZERO;
         JPanel a = vbox(); put(a, bsSection("Assets", c(0x047857)));
-        for (Account acc : ACCOUNTS) if (acc.type().equals("ASSET")) { BigDecimal v = g(bal, acc.name()); put(a, bsRow(acc.name(), money(v))); }
+        for (Account acc : AccountingEngine.ACCOUNTS) {
+            if (acc.getType().equals("ASSET")) {
+                BigDecimal v = g(bal, acc.getName());
+                totalA = totalA.add(v);
+                put(a, bsRow(acc.getName(), money(v)));
+            }
+        }
         bsLeft.add(a, BorderLayout.NORTH); bsLeft.add(total("Total Assets:", money(totalA)), BorderLayout.SOUTH);
 
         JPanel r = vbox(); put(r, bsSection("Liabilities", c(0xB45309)));
-        for (Account acc : ACCOUNTS) if (acc.type().equals("LIABILITIES")) { BigDecimal v = g(bal, acc.name()); totalL = totalL.add(v); put(r, bsRow(acc.name(), money(v))); }
+        for (Account acc : AccountingEngine.ACCOUNTS) {
+            if (acc.getType().equals("LIABILITY")) {
+                BigDecimal v = g(bal, acc.getName());
+                totalL = totalL.add(v);
+                put(r, bsRow(acc.getName(), money(v)));
+            }
+        }
         r.add(Box.createVerticalStrut(24)); put(r, bsSection("Owner's Equity", BLUE_D));
-        BigDecimal net = netIncome(bal), cap = g(bal, "Owner's Capital"), equity = cap.add(net);
-        put(r, bsRow("Owner's Capital", money(cap))); put(r, bsRow("Net Income / Retained", money(net)));
-        BigDecimal totalLE = totalL;
+        BigDecimal net = engine.getNetIncome(bal), cap = g(bal, "Owner's Capital"), equity = cap.add(net);
+        put(r, bsRow("Owner's Capital", money(cap)));
+        put(r, bsRow("Net Income", money(net)));
+        BigDecimal totalLE = totalL.add(equity);
         bsRight.add(r, BorderLayout.NORTH); bsRight.add(total("Total Liabilities & Equity:", money(totalLE)), BorderLayout.SOUTH);
 
-        boolean ok = isBalanced(totalA, totalLE);
+        boolean ok = engine.isBalanced(totalA, totalLE);
         balBadge.setText(ok ? "\u2713  Balanced" : "\u26A0  Out of Balance");
         balBadge.fill = ok ? c(0xD1FAE5) : c(0xFFE4E6); balBadge.setForeground(ok ? c(0x065F46) : c(0x9F1239));
         balBadge.repaint(); bsLeft.revalidate(); bsRight.revalidate(); bsLeft.repaint(); bsRight.repaint();
     }
 
-    static BigDecimal netIncome(Map<String, BigDecimal> b) {
-        // TODO: finish the expense calculation
-        return g(b, "Service Revenue").subtract(totalExpenses(b));
-    }
-
-    // ---------- re-render everything ----------
     void refresh() {
-        Map<String, BigDecimal> bal = balances();
-        BigDecimal assets = g(bal, "Cash").add(g(bal, "Accounts Receivable"));
-        BigDecimal net = netIncome(bal);
-        vAssets.setText(money(assets)); vLiab.setText(money(g(bal, "Accounts Receivable")));
-        vEquity.setText(money(g(bal, "Owner's Capital"))); vNet.setText(money(net));
+        Map<String, BigDecimal> bal = engine.calculateBalances();
+        BigDecimal assets = engine.sumByType(bal, "ASSET");
+        BigDecimal liab = engine.sumByType(bal, "LIABILITY");
+        BigDecimal equity = engine.sumByType(bal, "EQUITY");
+        BigDecimal net = engine.getNetIncome(bal);
+        vAssets.setText(money(assets));
+        vLiab.setText(money(liab));
+        vEquity.setText(money(equity));
+        vNet.setText(money(net));
 
-        // transactions
+        List<Tx> txs = engine.getTransactions();
         txModel.setRowCount(0); txIds.clear();
         countPill.setText(txs.size() + " Records");
         if (txs.isEmpty()) txModel.addRow(new Object[]{"", "", "No transactions recorded yet.", "", "", "", ""});
         for (Tx t : txs) {
-            txIds.add(t.id());
-            txModel.addRow(new Object[]{"#" + t.id(), t.date(), t.description(), t.debit(), t.credit(), money(t.amount()), "Delete"});
+            txIds.add(t.getId());
+            txModel.addRow(new Object[]{"#" + t.getId(), t.getDate(), t.getDescription(), t.getDebit(), t.getCredit(), money(t.getAmount()), "Delete"});
         }
 
-        // accounts
         accModel.setRowCount(0);
-        for (Account a : ACCOUNTS) accModel.addRow(new Object[]{a.code(), a.name(), a.type(), a.normal(), money(g(bal, a.name()))});
+        for (Account acc : AccountingEngine.ACCOUNTS) {
+            accModel.addRow(new Object[]{acc.getCode(), acc.getName(), acc.getType(), acc.getNormal(), money(g(bal, acc.getName()))});
+        }
 
-        // journal
         jModel.setRowCount(0); jKinds.clear();
         if (txs.isEmpty()) { jModel.addRow(new Object[]{"", "Journal is empty.", "", ""}); jKinds.add(2); }
         for (Tx t : txs) {
-            jModel.addRow(new Object[]{t.date(), t.debit(), money(t.amount()), "-"}); jKinds.add(0);
-            jModel.addRow(new Object[]{"", t.credit(), "-", money(t.amount())}); jKinds.add(1);
-            jModel.addRow(new Object[]{"", "(" + t.description() + ")", "", ""}); jKinds.add(2);
+            jModel.addRow(new Object[]{t.getDate(), t.getDebit(), money(t.getAmount()), "-"}); jKinds.add(0);
+            jModel.addRow(new Object[]{"", t.getCredit(), "-", money(t.getAmount())}); jKinds.add(1);
+            String tag = t.isAdjustment() ? " [Adjustment]" : "";
+            jModel.addRow(new Object[]{"", "(" + t.getDescription() + ")" + tag, "", ""}); jKinds.add(2);
         }
 
-        // ledger
+        List<Tx> adjs = engine.getAdjustingEntries();
+        adjModel.setRowCount(0); adjIds.clear();
+        adjCountPill.setText(adjs.size() + (adjs.size() == 1 ? " Adjustment" : " Adjustments"));
+        if (adjs.isEmpty()) adjModel.addRow(new Object[]{"", "", "No adjusting entries recorded yet.", "", "", "", ""});
+        for (Tx t : adjs) {
+            adjIds.add(t.getId());
+            adjModel.addRow(new Object[]{"#" + t.getId(), t.getDate(), t.getDescription(), t.getDebit(), t.getCredit(), money(t.getAmount()), "Delete"});
+        }
+
         ledgerLeft.removeAll(); ledgerRight.removeAll();
-        for (int i = 0; i < ACCOUNTS.size(); i++) {
+        for (int i = 0; i < AccountingEngine.ACCOUNTS.size(); i++) {
             JPanel col = i % 2 == 0 ? ledgerLeft : ledgerRight;
             if (i >= 2) col.add(Box.createVerticalStrut(24));
-            put(col, ledgerCard(ACCOUNTS.get(i), bal));
+            put(col, ledgerCard(AccountingEngine.ACCOUNTS.get(i)));
         }
         ledgerLeft.revalidate(); ledgerRight.revalidate(); ledgerLeft.repaint(); ledgerRight.repaint();
 
