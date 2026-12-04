@@ -273,7 +273,7 @@ public class AccountingSystem {
         Round card = new Round(WHITE, S200, 16);
         card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
         card.setBorder(new EmptyBorder(32, 32, 32, 32));
-        card.setPreferredSize(new Dimension(420, 440));
+        card.setPreferredSize(new Dimension(420, 480));
 
         final boolean[] isCreate = {false};
         Btn signInTab = new Btn("Sign In", WHITE, S100, S900, S900, null, 8);
@@ -297,6 +297,15 @@ public class AccountingSystem {
         submitBtn.setFont(font(Font.BOLD, 14));
         submitBtn.setBorder(new EmptyBorder(12, 16, 12, 16));
         submitBtn.setMaximumSize(new Dimension(360, 44));
+        Btn forgotBtn = new Btn("Forgot password?", WHITE, S50, BLUE, BLUE_D, null, 8);
+        forgotBtn.setFont(font(Font.PLAIN, 13));
+        forgotBtn.setBorder(new EmptyBorder(8, 0, 8, 0));
+        forgotBtn.addActionListener(e -> new PasswordResetDialog(
+                SwingUtilities.getWindowAncestor(card), engine.passwordResetService(), emailF.getText(), () -> {
+                    passF.setText("");
+                    msgLbl.setForeground(c(0x047857));
+                    msgLbl.setText("Password updated. You can now sign in.");
+                }).setVisible(true));
 
         Runnable syncMode = () -> {
             if (!isCreate[0]) {
@@ -311,6 +320,8 @@ public class AccountingSystem {
                 signInTab.fill = S100; createTab.fill = WHITE;
             }
             msgLbl.setText("");
+            msgLbl.setForeground(ROSE);
+            forgotBtn.setVisible(!isCreate[0]);
             switcher.repaint();
         };
 
@@ -318,6 +329,7 @@ public class AccountingSystem {
         createTab.addActionListener(e -> { isCreate[0] = true; syncMode.run(); });
 
         ActionListener authAction = e -> {
+            msgLbl.setForeground(ROSE);
             String email = emailF.getText().trim();
             String pass = new String(passF.getPassword());
             if (!isCreate[0]) {
@@ -354,6 +366,8 @@ public class AccountingSystem {
         put(card, msgLbl);
         card.add(Box.createVerticalStrut(12));
         put(card, submitBtn);
+        card.add(Box.createVerticalStrut(6));
+        put(card, forgotBtn);
 
         right.add(card);
         wrap.add(left);

@@ -1,0 +1,6 @@
+accounting.db
+accounting.db-*
+target/
+lib/
+dist/
+mail.properties

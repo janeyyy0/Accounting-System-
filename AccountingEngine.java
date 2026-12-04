@@ -8,8 +8,9 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.sql.SQLException;
 
-public class AccountingEngine {
+public class AccountingEngine implements AutoCloseable {
     public static final List<Account> ACCOUNTS = List.of(
             new Account("1010", "Cash", "ASSET", "Debit"),
             new Account("1020", "Accounts Receivable", "ASSET", "Debit"),
@@ -24,10 +25,21 @@ public class AccountingEngine {
     private final List<Tx> transactions = new ArrayList<>();
     private UserAccount loggedInUser;
     private int nextTxId = 1;
+    private final DatabaseManager database;
 
     public AccountingEngine() {
-        users.add(new UserAccount("admin@company.com", "password123"));
-        resetDemo();
+        try {
+            database = new DatabaseManager();
+            database.ensureAdminUser("admin@company.com", Passwords.hash("password123"));
+            users.addAll(database.loadUsers());
+            transactions.addAll(database.loadTransactions());
+            nextTxId = transactions.stream().mapToInt(Tx::getId).max().orElse(0) + 1;
+            if (transactions.isEmpty()) {
+                resetDemo();
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException("Could not initialize the accounting database.", exception);
+        }
     }
 
     public boolean signUp(String email, String password) {
@@ -40,10 +52,17 @@ public class AccountingEngine {
                 return false;
             }
         }
-        UserAccount created = new UserAccount(normalized, password);
-        users.add(created);
-        loggedInUser = created;
-        return true;
+        UserAccount created = new UserAccount(normalized, Passwords.hash(password));
+        try {
+            if (!database.insertUser(created)) {
+                return false;
+            }
+            users.add(created);
+            loggedInUser = created;
+            return true;
+        } catch (SQLException exception) {
+            return false;
+        }
     }
 
     public boolean signIn(String email, String password) {
@@ -51,6 +70,13 @@ public class AccountingEngine {
             return false;
         }
         String normalized = email.trim().toLowerCase(Locale.ROOT);
+        try {
+            List<UserAccount> savedUsers = database.loadUsers();
+            users.clear();
+            users.addAll(savedUsers);
+        } catch (SQLException exception) {
+            throw new IllegalStateException("Could not read user accounts.", exception);
+        }
         for (UserAccount u : users) {
             if (u.getEmail().equals(normalized) && u.checkPassword(password)) {
                 loggedInUser = u;
@@ -58,6 +84,15 @@ public class AccountingEngine {
             }
         }
         return false;
+    }
+
+    PasswordResetService passwordResetService() {
+        return new PasswordResetService(database, new GmailEmailSender());
+    }
+
+    @Override
+    public void close() throws SQLException {
+        database.close();
     }
 
     public void signOut() {
@@ -75,6 +110,11 @@ public class AccountingEngine {
         addSeed("2026-10-05", "Purchased Office Supplies on Account", "Office Supplies", "Accounts Payable", "1200", false);
         addSeed("2026-10-10", "Provided Consulting Services to Client", "Cash", "Service Revenue", "3500", false);
         addSeed("2026-10-15", "Paid Office Rent Expense", "Rent Expense", "Cash", "1500", false);
+        try {
+            database.resetTransactions(transactions);
+        } catch (SQLException exception) {
+            throw new IllegalStateException("Could not reset transactions in the accounting database.", exception);
+        }
     }
 
     private void addSeed(String date, String description, String debit, String credit, String rawAmount, boolean adjustment) {
@@ -138,12 +178,27 @@ public class AccountingEngine {
             return "Amount must be greater than zero.";
         }
 
-        transactions.add(0, new Tx(nextTxId++, date.trim(), description.trim(), debitAccount, creditAccount, amount, adjustment));
-        return null;
+        Tx transaction = new Tx(nextTxId++, date.trim(), description.trim(), debitAccount, creditAccount, amount, adjustment);
+        try {
+            database.insertTransaction(transaction);
+            transactions.add(0, transaction);
+            return null;
+        } catch (SQLException exception) {
+            nextTxId--;
+            return "Could not save the transaction to the database.";
+        }
     }
 
     public void deleteTransaction(int id) {
-        transactions.removeIf(tx -> tx.getId() == id);
+        try {
+            database.deleteTransaction(id);
+            transactions.removeIf(tx -> tx.getId() == id);
+            if (transactions.isEmpty()) {
+                nextTxId = 1;
+            }
+        } catch (SQLException exception) {
+            throw new IllegalStateException("Could not delete the transaction from the accounting database.", exception);
+        }
     }
 
     public List<Tx> getTransactions() {

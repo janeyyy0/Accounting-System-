@@ -3,7 +3,7 @@ public class UserAccount {
     private final String password;
 
     public UserAccount(String email, String password) {
-        this.email = email.trim().toLowerCase();
+        this.email = email.trim().toLowerCase(java.util.Locale.ROOT);
         this.password = password;
     }
 
@@ -12,6 +12,10 @@ public class UserAccount {
     }
 
     public boolean checkPassword(String inputPassword) {
-        return inputPassword != null && password.equals(inputPassword);
+        return Passwords.matches(inputPassword, password);
+    }
+
+    public String getPasswordForDatabase() {
+        return password;
     }
 }
