@@ -32,6 +32,12 @@ final class RemoteApi {
     }
 
     String email() { return email; }
+    String url() { return base.toString(); }
+
+    static final class ApiException extends IllegalStateException {
+        final int status;
+        ApiException(int status, String message) { super(message); this.status = status; }
+    }
 
     boolean authenticate(String action, String email, String password) {
         token = null;
@@ -64,14 +70,14 @@ final class RemoteApi {
             JsonElement json = ApiJson.GSON.fromJson(response.body(), JsonElement.class);
             if (response.statusCode() >= 400) {
                 if (response.statusCode() == 401) token = null;
-                throw new IllegalStateException(json != null && json.isJsonObject() && json.getAsJsonObject().has("error")
+                throw new ApiException(response.statusCode(), json != null && json.isJsonObject() && json.getAsJsonObject().has("error")
                         ? json.getAsJsonObject().get("error").getAsString() : "The server could not complete this request.");
             }
             return json;
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt(); throw new IllegalStateException("Request interrupted.");
         } catch (java.io.IOException | com.google.gson.JsonParseException failure) {
-            throw new IllegalStateException("Could not reach the accounting API. Check your connection and API URL.");
+            throw new ApiException(0, "Could not reach the accounting API. Your local changes are still saved.");
         }
     }
 }

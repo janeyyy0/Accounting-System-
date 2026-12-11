@@ -235,13 +235,14 @@ public class AccountingSystem {
     }
 
     private final AccountingEngine engine = new AccountingEngine();
+    private SyncControls syncControls;
     CardLayout rootLayout;
     JPanel rootContainer;
 
     final List<Integer> txIds = new ArrayList<>(), adjIds = new ArrayList<>(), jKinds = new ArrayList<>();
     JLabel vAssets, vLiab, vEquity, vNet;
     DefaultTableModel txModel = model("ID", "Date", "Description", "Debit Account", "Credit Account", "Amount", "Action"),
-            accModel = model("Code", "Account Name", "Type", "Normal Balance", "Current Balance"),
+            accModel = model("Code", "Account Name", "Type", "Normal Balance", "Financial Statement", "Current Balance"),
             jModel = model("Date", "Account Titles & Description", "Debit ($)", "Credit ($)"),
             adjModel = model("ID", "Date", "Description", "Debit Account", "Credit Account", "Amount", "Action");
     Pill countPill, adjCountPill, balBadge;
@@ -550,6 +551,10 @@ public class AccountingSystem {
         logout.addActionListener(e -> { if (perform(engine::signOut)) rootLayout.show(rootContainer, "AUTH"); });
         right.add(logout);
         h.add(right, BorderLayout.EAST);
+        if (!engine.isOnline()) {
+            syncControls = new SyncControls(engine, this::refresh);
+            h.add(syncControls, BorderLayout.SOUTH);
+        }
         return h;
     }
 
@@ -713,13 +718,14 @@ public class AccountingSystem {
     }
 
     JComponent accountsPage() {
-        JTable t = table(accModel, 42, 42, 13, 16, Set.of(4), Set.of(), 80, 260, 140, 140, 160);
+        JTable t = table(accModel, 42, 42, 13, 16, Set.of(5), Set.of(), 80, 260, 140, 140, 180, 160);
         TableColumnModel cm = t.getColumnModel();
         cm.getColumn(0).setCellRenderer(new Cell(SwingConstants.LEFT, mono(Font.BOLD, 12), S500, 16));
         cm.getColumn(1).setCellRenderer(new Cell(SwingConstants.LEFT, font(Font.PLAIN, 13), S900, 16));
         cm.getColumn(2).setCellRenderer(new PillCell(s -> typeColors(s), 6));
         cm.getColumn(3).setCellRenderer(new Cell(SwingConstants.LEFT, font(Font.PLAIN, 13), S500, 16));
-        cm.getColumn(4).setCellRenderer(new Cell(SwingConstants.RIGHT, font(Font.BOLD, 13), S800, 16, s -> s.startsWith("$-") ? c(0xE11D48) : S800));
+        cm.getColumn(4).setCellRenderer(new Cell(SwingConstants.LEFT, font(Font.PLAIN, 13), S500, 16));
+        cm.getColumn(5).setCellRenderer(new Cell(SwingConstants.RIGHT, font(Font.BOLD, 13), S800, 16, s -> s.startsWith("$-") ? c(0xE11D48) : S800));
         return tablePage(heading("Chart of Accounts", "List of standard accounting categories with current balances.", null), t);
     }
 
@@ -927,8 +933,14 @@ public class AccountingSystem {
             }
         }
         r.add(Box.createVerticalStrut(24)); put(r, bsSection("Owner's Equity", BLUE_D));
-        BigDecimal net = engine.getNetIncome(bal), cap = g(bal, "Owner's Capital"), equity = cap.add(net);
-        put(r, bsRow("Owner's Capital", money(cap)));
+        BigDecimal net = engine.getNetIncome(bal), equity = net;
+        for (Account acc : AccountingEngine.ACCOUNTS) {
+            if (acc.getType().equals("EQUITY")) {
+                BigDecimal value = g(bal, acc.getName());
+                equity = equity.add(value);
+                put(r, bsRow(acc.getName(), money(value)));
+            }
+        }
         put(r, bsRow("Net Income", money(net)));
         BigDecimal totalLE = totalL.add(equity);
         bsRight.add(r, BorderLayout.NORTH); bsRight.add(total("Total Liabilities & Equity:", money(totalLE)), BorderLayout.SOUTH);
@@ -940,6 +952,7 @@ public class AccountingSystem {
     }
 
     void refresh() {
+        if (syncControls != null) syncControls.updateStatus();
         Map<String, BigDecimal> bal = engine.calculateBalances();
         BigDecimal assets = engine.sumByType(bal, "ASSET");
         BigDecimal liab = engine.sumByType(bal, "LIABILITY");
@@ -961,7 +974,8 @@ public class AccountingSystem {
 
         accModel.setRowCount(0);
         for (Account acc : AccountingEngine.ACCOUNTS) {
-            accModel.addRow(new Object[]{acc.getCode(), acc.getName(), acc.getType(), acc.getNormal(), money(g(bal, acc.getName()))});
+            accModel.addRow(new Object[]{acc.getCode(), acc.getName(), acc.getType(), acc.getNormal(),
+                    acc.getFinancialStatement(), money(g(bal, acc.getName()))});
         }
 
         jModel.setRowCount(0); jKinds.clear();

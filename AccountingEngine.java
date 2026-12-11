@@ -12,14 +12,33 @@ import java.sql.SQLException;
 
 public class AccountingEngine implements AutoCloseable {
     public static final List<Account> ACCOUNTS = List.of(
-            new Account("1010", "Cash", "ASSET", "Debit"),
-            new Account("1020", "Accounts Receivable", "ASSET", "Debit"),
-            new Account("1030", "Office Supplies", "ASSET", "Debit"),
-            new Account("2010", "Accounts Payable", "LIABILITY", "Credit"),
-            new Account("3010", "Owner's Capital", "EQUITY", "Credit"),
-            new Account("4010", "Service Revenue", "REVENUE", "Credit"),
-            new Account("5010", "Rent Expense", "EXPENSE", "Debit"),
-            new Account("5020", "Utilities Expense", "EXPENSE", "Debit"));
+            new Account("1001", "Cash", "ASSET", "Debit", "Balance Sheet"),
+            new Account("1010", "Accounts Receivable", "ASSET", "Debit", "Balance Sheet"),
+            new Account("1020", "Prepaid Expenses", "ASSET", "Debit", "Balance Sheet"),
+            new Account("1030", "Inventory", "ASSET", "Debit", "Balance Sheet"),
+            new Account("1040", "Fixed Assets", "ASSET", "Debit", "Balance Sheet"),
+            new Account("1050", "Accumulated Depreciation", "ASSET", "Credit", "Balance Sheet"),
+            new Account("1060", "Other Assets", "ASSET", "Debit", "Balance Sheet"),
+            new Account("2001", "Accounts Payable", "LIABILITY", "Credit", "Balance Sheet"),
+            new Account("2010", "Accrued Liabilities", "LIABILITY", "Credit", "Balance Sheet"),
+            new Account("2020", "Taxes Payable", "LIABILITY", "Credit", "Balance Sheet"),
+            new Account("2030", "Payroll Payable", "LIABILITY", "Credit", "Balance Sheet"),
+            new Account("2040", "Notes Payable", "LIABILITY", "Credit", "Balance Sheet"),
+            new Account("3001", "Common Stock", "EQUITY", "Credit", "Balance Sheet"),
+            new Account("3010", "Retained Earnings", "EQUITY", "Credit", "Balance Sheet"),
+            new Account("3020", "Additional Paid in Capital", "EQUITY", "Credit", "Balance Sheet"),
+            new Account("4001", "Revenue", "REVENUE", "Credit", "Income Statement"),
+            new Account("4010", "Sales Returns and Allowances", "REVENUE", "Debit", "Income Statement"),
+            new Account("5001", "Cost of Goods Sold", "EXPENSE", "Debit", "Income Statement"),
+            new Account("5010", "Advertising Expense", "EXPENSE", "Debit", "Income Statement"),
+            new Account("5020", "Bank Fees", "EXPENSE", "Debit", "Income Statement"),
+            new Account("5030", "Depreciation Expense", "EXPENSE", "Debit", "Income Statement"),
+            new Account("5040", "Payroll Tax Expense", "EXPENSE", "Debit", "Income Statement"),
+            new Account("5050", "Rent Expense", "EXPENSE", "Debit", "Income Statement"),
+            new Account("5060", "Supplies Expense", "EXPENSE", "Debit", "Income Statement"),
+            new Account("5070", "Utilities Expense", "EXPENSE", "Debit", "Income Statement"),
+            new Account("5080", "Wages Expense", "EXPENSE", "Debit", "Income Statement"),
+            new Account("6001", "Other Expenses", "OTHER", "Debit", "Income Statement"));
 
     private final List<UserAccount> users = new ArrayList<>();
     private final List<Tx> transactions = new ArrayList<>();
@@ -27,6 +46,20 @@ public class AccountingEngine implements AutoCloseable {
     private int nextTxId = 1;
     private final DatabaseManager database;
     private final RemoteApi remote;
+    private SyncService syncService;
+
+    SyncService syncService() {
+        if (remote != null || loggedInUser == null) return null;
+        if (syncService == null || !syncService.owner.equals(currentUser())) {
+            if (syncService != null) syncService.close();
+            syncService = new SyncService(database, currentUser());
+        }
+        return syncService;
+    }
+
+    void refreshAfterSync(SyncService source) {
+        if (source == syncService && loggedInUser != null) reloadTransactions();
+    }
 
     public AccountingEngine() {
         remote = RemoteApi.configured();
@@ -116,6 +149,7 @@ public class AccountingEngine implements AutoCloseable {
 
     @Override
     public void close() throws SQLException {
+        if (syncService != null) { syncService.close(); syncService = null; }
         if (remote != null) {
             try { remote.logout(); } catch (IllegalStateException ignored) { /* Server sessions also expire automatically. */ }
             loggedInUser = null; transactions.clear(); return;
@@ -128,6 +162,7 @@ public class AccountingEngine implements AutoCloseable {
     }
 
     public void signOut() {
+        if (syncService != null) { syncService.close(); syncService = null; }
         if (remote != null) {
             try { remote.logout(); } catch (IllegalStateException ignored) { /* Clear local access even if offline. */ }
             loggedInUser = null; transactions.clear(); return;
@@ -182,9 +217,9 @@ public class AccountingEngine implements AutoCloseable {
 
     private void resetDemoEntries(String user, boolean initialSeed) {
         List<Tx> seeds = List.of(
-                new Tx(1, "2026-10-01", "Initial Capital Investment", "Cash", "Owner's Capital", parseAmount("10000"), false),
-                new Tx(2, "2026-10-05", "Purchased Office Supplies on Account", "Office Supplies", "Accounts Payable", parseAmount("1200"), false),
-                new Tx(3, "2026-10-10", "Provided Consulting Services to Client", "Cash", "Service Revenue", parseAmount("3500"), false),
+                new Tx(1, "2026-10-01", "Initial Capital Investment", "Cash", "Common Stock", parseAmount("10000"), false),
+                new Tx(2, "2026-10-05", "Purchased Prepaid Expenses on Account", "Prepaid Expenses", "Accounts Payable", parseAmount("1200"), false),
+                new Tx(3, "2026-10-10", "Provided Consulting Services to Client", "Cash", "Revenue", parseAmount("3500"), false),
                 new Tx(4, "2026-10-15", "Paid Office Rent Expense", "Rent Expense", "Cash", parseAmount("1500"), false));
         try {
             database.resetTransactions(seeds, user, initialSeed);
@@ -202,6 +237,9 @@ public class AccountingEngine implements AutoCloseable {
                 return a;
             }
         }
+        if ("Office Supplies".equalsIgnoreCase(name)) return findAccount("Prepaid Expenses");
+        if ("Service Revenue".equalsIgnoreCase(name)) return findAccount("Revenue");
+        if ("Owner's Capital".equalsIgnoreCase(name)) return findAccount("Common Stock");
         return null;
     }
 
@@ -238,8 +276,8 @@ public class AccountingEngine implements AutoCloseable {
         if (debitAccount.equalsIgnoreCase(creditAccount)) {
             return "Debit and credit accounts must be different.";
         }
-        if (description == null || description.trim().isEmpty()) {
-            return "Please enter a description.";
+        if (description == null || description.trim().isEmpty() || description.trim().length() > 1000) {
+            return "Please enter a description of 1 to 1000 characters.";
         }
         if (findAccount(debitAccount) == null || findAccount(creditAccount) == null) {
             return "Selected account does not exist in the chart of accounts.";

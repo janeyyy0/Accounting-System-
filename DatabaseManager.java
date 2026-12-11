@@ -13,6 +13,7 @@ import java.util.Locale;
 public class DatabaseManager implements AutoCloseable {
     private final boolean mysql;
     private Connection connection;
+    final SyncStore sync;
 
     public DatabaseManager() throws SQLException {
         this(DatabaseConfig.load());
@@ -25,10 +26,11 @@ public class DatabaseManager implements AutoCloseable {
     DatabaseManager(DatabaseConfig config, boolean migrate) throws SQLException {
         mysql = config.mysql;
         connection = config.connect();
+        sync = new SyncStore(this, connection);
         try {
             if (!mysql) try (Statement s = connection.createStatement()) { s.execute("PRAGMA busy_timeout=10000"); }
             if (migrate && !mysql) backupLegacy(config.url);
-            if (migrate) initialize();
+            if (migrate) { initialize(); sync.initialize(); }
         }
         catch (SQLException failure) { connection.close(); throw failure; }
     }
@@ -40,8 +42,10 @@ public class DatabaseManager implements AutoCloseable {
         try (Statement s = connection.createStatement(); ResultSet r = s.executeQuery("PRAGMA table_info(transactions)")) {
             while (r.next()) { exists = true; if ("owner_email".equals(r.getString("name"))) hasOwner = true; }
         }
-        if (exists && !hasOwner && !url.contains(":memory:") && !url.contains("?")) {
-            Path backup = Path.of(url.substring("jdbc:sqlite:".length()) + ".before-accounts-" + java.util.UUID.randomUUID() + ".bak");
+        boolean hasSync;
+        try (Statement s = connection.createStatement(); ResultSet r = s.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_entries'")) { hasSync = r.next(); }
+        if (exists && (!hasOwner || !hasSync) && !url.contains(":memory:") && !url.contains("?")) {
+            Path backup = Path.of(url.substring("jdbc:sqlite:".length()) + (hasOwner ? ".before-sync-" : ".before-accounts-") + java.util.UUID.randomUUID() + ".bak");
             try (PreparedStatement s = connection.prepareStatement("VACUUM INTO ?")) {
                 s.setString(1, backup.toAbsolutePath().toString()); s.execute();
             }
@@ -127,10 +131,10 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     @FunctionalInterface
-    private interface DatabaseAction<T> { T run() throws SQLException; }
+    interface DatabaseAction<T> { T run() throws SQLException; }
 
     // Keep each data change and its history entry in the same commit.
-    private <T> T inTransaction(DatabaseAction<T> action) throws SQLException {
+    <T> T inTransaction(DatabaseAction<T> action) throws SQLException {
         connection.setAutoCommit(false);
         try {
             T result = action.run();
@@ -339,20 +343,31 @@ public class DatabaseManager implements AutoCloseable {
 
     public synchronized int insertTransaction(Tx tx, String user) throws SQLException {
         return inTransaction(() -> {
+            sync.lockOwner(user);
             int id = insertTransactionRow(tx, user);
+            sync.added(user, id, tx);
             recordActivity(user, tx.isAdjustment() ? "Adjustment added" : "Transaction added",
                     ActivityLog.transactionDetails(new Tx(id, tx.getDate(), tx.getDescription(), tx.getDebit(), tx.getCredit(), tx.getAmount(), tx.isAdjustment())));
             return id;
         });
     }
 
-    private int insertTransactionRow(Tx tx, String user) throws SQLException {
+    int insertTransactionRow(Tx tx, String user) throws SQLException {
+        int localId = 0;
+        if (!mysql) {
+            try (Statement s = connection.createStatement()) {
+                s.executeUpdate("UPDATE transaction_sequence SET last_id=MAX(last_id,(SELECT COALESCE(MAX(id),0) FROM transactions))+1 WHERE singleton=1");
+                try (ResultSet r = s.executeQuery("SELECT last_id FROM transaction_sequence WHERE singleton=1")) { if (!r.next()) throw new SQLException("Missing ID sequence."); localId = r.getInt(1); }
+            }
+        }
         try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT INTO transactions(tx_date, description, debit_account, credit_account, amount, adjustment, owner_email) VALUES (?, ?, ?, ?, ?, ?, ?)", Statement.RETURN_GENERATED_KEYS)) {
+                "INSERT INTO transactions(tx_date, description, debit_account, credit_account, amount, adjustment, owner_email" + (mysql ? "" : ",id") + ") VALUES (?, ?, ?, ?, ?, ?, ?" + (mysql ? "" : ",?") + ")", Statement.RETURN_GENERATED_KEYS)) {
             statement.setString(1, tx.getDate()); statement.setString(2, tx.getDescription());
             statement.setString(3, tx.getDebit()); statement.setString(4, tx.getCredit());
             statement.setString(5, tx.getAmount().toPlainString()); statement.setInt(6, tx.isAdjustment() ? 1 : 0);
-            statement.setString(7, user); statement.executeUpdate();
+            statement.setString(7, user);
+            if (!mysql) statement.setInt(8, localId);
+            statement.executeUpdate();
             try (ResultSet keys = statement.getGeneratedKeys()) {
                 if (!keys.next()) throw new SQLException("No transaction ID returned.");
                 return keys.getInt(1);
@@ -362,6 +377,7 @@ public class DatabaseManager implements AutoCloseable {
 
     public synchronized void deleteTransaction(int id, String user) throws SQLException {
         inTransaction(() -> {
+            sync.lockOwner(user);
             Tx deleted;
             try (PreparedStatement statement = connection.prepareStatement("SELECT * FROM transactions WHERE id = ? AND owner_email = ?")) {
                 statement.setInt(1, id);
@@ -373,6 +389,7 @@ public class DatabaseManager implements AutoCloseable {
                             new BigDecimal(result.getString("amount")), result.getInt("adjustment") == 1);
                 }
             }
+            sync.deleted(user, id);
             try (PreparedStatement statement = connection.prepareStatement("DELETE FROM transactions WHERE id = ? AND owner_email = ?")) {
                 statement.setInt(1, id);
                 statement.setString(2, user);
@@ -386,13 +403,16 @@ public class DatabaseManager implements AutoCloseable {
 
     public synchronized void resetTransactions(List<Tx> transactions, String user, boolean initialSeed) throws SQLException {
         inTransaction(() -> {
+            sync.lockOwner(user);
+            for (Tx old : loadTransactions(user)) sync.deleted(user, old.getId());
             int removed;
             try (PreparedStatement statement = connection.prepareStatement("DELETE FROM transactions WHERE owner_email = ?")) {
                 statement.setString(1, user);
                 removed = statement.executeUpdate();
             }
             for (Tx tx : transactions) {
-                insertTransactionRow(tx, user);
+                int id = insertTransactionRow(tx, user);
+                sync.added(user, id, tx);
             }
             recordActivity(user, initialSeed ? "Demo initialized" : "Demo reset",
                     "Replaced " + removed + " entries with " + transactions.size() + " demo entries. Activity history retained.");

@@ -98,6 +98,12 @@ public final class AccountingServer implements AutoCloseable {
                 engine.resumeUser(owner); // Identity always comes from the validated session, never the request body.
                 if (method.equals("POST") && path.equals("/api/auth/logout")) {
                     db.revokeSession(hash(token)); engine.signOut(); send(exchange, 200, Map.of("ok", true));
+                } else if (method.equals("GET") && path.equals("/api/sync")) {
+                    send(exchange, 200, db.sync.entries(owner, false));
+                } else if (method.equals("POST") && path.equals("/api/sync")) {
+                    SyncEntry entry = ApiJson.GSON.fromJson(body, SyncEntry.class);
+                    validateSync(entry, engine);
+                    send(exchange, 200, db.sync.accept(owner, entry));
                 } else if (method.equals("GET") && path.equals("/api/transactions")) {
                     send(exchange, 200, engine.getTransactions());
                 } else if (method.equals("POST") && path.equals("/api/transactions")) {
@@ -133,6 +139,21 @@ public final class AccountingServer implements AutoCloseable {
         String value = body.get(key).getAsString();
         if (value.isBlank() || value.length() > limit) throw new IllegalArgumentException("Invalid field length.");
         return value;
+    }
+    private static void validateSync(SyncEntry e, AccountingEngine engine) {
+        if (e == null || e.uid() == null || e.operation() == null
+                || !e.uid().matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+                || !e.operation().matches("[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+                || e.baseRevision() < 0 || e.baseRevision() == Long.MAX_VALUE) throw new IllegalArgumentException("Invalid sync identity.");
+        Tx tx = e.transaction();
+        if (tx == null || tx.getDate() == null || tx.getDate().length() != 10
+                || tx.getDescription() == null || tx.getDescription().isBlank() || tx.getDescription().length() > 1000
+                || tx.getDebit() == null || tx.getCredit() == null || engine.findAccount(tx.getDebit()) == null
+                || engine.findAccount(tx.getCredit()) == null || tx.getDebit().equalsIgnoreCase(tx.getCredit())
+                || tx.getAmount() == null || tx.getAmount().signum() <= 0 || tx.getAmount().scale() > 2
+                || tx.getAmount().precision() - tx.getAmount().scale() > 15) throw new IllegalArgumentException("Invalid entry.");
+        try { AccountingEngine.validateDate(tx.getDate()); }
+        catch (java.time.format.DateTimeParseException invalid) { throw new IllegalArgumentException("Invalid date."); }
     }
     private static String hash(String token) throws Exception {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.UTF_8)));

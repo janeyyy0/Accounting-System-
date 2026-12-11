@@ -5,12 +5,14 @@ public class Account {
     private final String name;
     private final String type;
     private final String normal;
+    private final String financialStatement;
 
-    public Account(String code, String name, String type, String normal) {
+    public Account(String code, String name, String type, String normal, String financialStatement) {
         this.code = code;
         this.name = name;
         this.type = type.toUpperCase();
         this.normal = normal;
+        this.financialStatement = financialStatement;
     }
 
     public String getCode() {
@@ -27,6 +29,10 @@ public class Account {
 
     public String getNormal() {
         return normal;
+    }
+
+    public String getFinancialStatement() {
+        return financialStatement;
     }
 
     public boolean isDebitNormal() {

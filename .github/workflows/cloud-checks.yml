@@ -34,3 +34,7 @@ jobs:
       - run: java -Djava.awt.headless=true -cp 'target/classes:target/cloud-test-classes:lib/*' CloudModeTest
         env:
           ACCOUNTING_TEST_MYSQL_URL: mysql://accounting_test:integration-test-only@127.0.0.1:3306/accounting_test
+      - run: javac --release 17 -cp 'target/classes:lib/*' -d target/sync-test-classes scripts/SyncTest.java
+      - run: java -Djava.awt.headless=true -cp 'target/classes:target/sync-test-classes:lib/*' SyncTest
+        env:
+          ACCOUNTING_TEST_MYSQL_URL: mysql://accounting_test:integration-test-only@127.0.0.1:3306/accounting_test
