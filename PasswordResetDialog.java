@@ -12,8 +12,8 @@ import javax.swing.border.EmptyBorder;
 final class PasswordResetDialog extends JDialog {
     private final AccountingSystem.Field email;
     private final AccountingSystem.Field code = new AccountingSystem.Field("", "Six-digit email code", true);
-    private final JPasswordField password = new JPasswordField();
-    private final JPasswordField confirmation = new JPasswordField();
+    private final PasswordField password = new PasswordField("", "New password");
+    private final PasswordField confirmation = new PasswordField("", "Confirm new password");
     private final JButton send = new JButton("Send code");
     private final JButton reset = new JButton("Reset password");
     private final JButton back = new JButton("Back to sign in");
@@ -36,11 +36,6 @@ final class PasswordResetDialog extends JDialog {
         form.add(Box.createVerticalStrut(16));
         AccountingSystem.put(form, AccountingSystem.labeled("Verification code", code));
         form.add(Box.createVerticalStrut(12));
-        for (JPasswordField field : new JPasswordField[]{password, confirmation}) {
-            field.setFont(AccountingSystem.font(Font.PLAIN, 14));
-            field.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createLineBorder(AccountingSystem.S300), new EmptyBorder(9, 12, 9, 12)));
-        }
         AccountingSystem.put(form, AccountingSystem.labeled("New password (8-128 characters)", password));
         form.add(Box.createVerticalStrut(12));
         AccountingSystem.put(form, AccountingSystem.labeled("Confirm new password", confirmation));

@@ -26,29 +26,47 @@ public class AccountingEngine implements AutoCloseable {
     private UserAccount loggedInUser;
     private int nextTxId = 1;
     private final DatabaseManager database;
+    private final RemoteApi remote;
 
     public AccountingEngine() {
+        remote = RemoteApi.configured();
+        if (remote != null) { database = null; return; }
         try {
-            database = new DatabaseManager();
+            database = new DatabaseManager(DatabaseConfig.parse(null, null, null));
             database.ensureAdminUser("admin@company.com", Passwords.hash("password123"));
-            users.addAll(database.loadUsers());
-            transactions.addAll(database.loadTransactions());
-            nextTxId = transactions.stream().mapToInt(Tx::getId).max().orElse(0) + 1;
-            if (transactions.isEmpty()) {
-                resetDemo();
-            }
         } catch (SQLException exception) {
-            throw new IllegalStateException("Could not initialize the accounting database.", exception);
+            throw new IllegalStateException("Could not initialize the local database.", exception);
         }
     }
 
+    AccountingEngine(DatabaseManager database) { this.database = database; this.remote = null; }
+
+    boolean isOnline() { return remote != null; }
+
+    void resumeUser(String email) {
+        loggedInUser = new UserAccount(email, "");
+        reloadTransactions();
+    }
+
+    private void reloadTransactions() {
+        try {
+            transactions.clear();
+            if (loggedInUser != null) transactions.addAll(remote == null
+                    ? database.loadTransactions(currentUser()) : remote.transactions());
+        } catch (SQLException exception) { throw new IllegalStateException("Could not load your ledger.", exception); }
+    }
+
     public boolean signUp(String email, String password) {
-        if (email == null || !email.contains("@") || password == null || password.length() < 4) {
+        if (remote != null) { if (!remote.authenticate("register", email, password)) return false; resumeUser(remote.email()); return true; }
+        if (!PasswordResetService.validEmail(email == null ? null : email.trim()) || email.length() > 254 || password == null || password.length() < 8 || password.length() > 128) {
+            recordActivity(attemptedUser(email), "Account creation rejected", "Invalid registration fields (unverified requester).");
             return false;
         }
         String normalized = email.trim().toLowerCase(Locale.ROOT);
+        try { users.clear(); users.addAll(database.loadUsers()); } catch (SQLException e) { throw new IllegalStateException("Could not read accounts.", e); }
         for (UserAccount u : users) {
             if (u.getEmail().equals(normalized)) {
+                recordActivity(normalized, "Account creation rejected", "Email already registered (unverified requester).");
                 return false;
             }
         }
@@ -59,14 +77,17 @@ public class AccountingEngine implements AutoCloseable {
             }
             users.add(created);
             loggedInUser = created;
+            reloadTransactions();
             return true;
         } catch (SQLException exception) {
-            return false;
+            throw new IllegalStateException("Could not create the account and save its activity log.", exception);
         }
     }
 
     public boolean signIn(String email, String password) {
+        if (remote != null) { if (!remote.authenticate("login", email, password)) return false; resumeUser(remote.email()); return true; }
         if (email == null || password == null) {
+            recordActivity(attemptedUser(email), "Sign in failed", "Missing credentials (unverified requester).");
             return false;
         }
         String normalized = email.trim().toLowerCase(Locale.ROOT);
@@ -79,24 +100,75 @@ public class AccountingEngine implements AutoCloseable {
         }
         for (UserAccount u : users) {
             if (u.getEmail().equals(normalized) && u.checkPassword(password)) {
+                recordActivity(u.getEmail(), "Signed in", "Opened the accounting dashboard.");
                 loggedInUser = u;
+                reloadTransactions();
                 return true;
             }
         }
+        recordActivity(attemptedUser(email), "Sign in failed", "Invalid email or password (unverified requester).");
         return false;
     }
 
     PasswordResetService passwordResetService() {
-        return new PasswordResetService(database, new GmailEmailSender());
+        return remote == null ? new PasswordResetService(database, new GmailEmailSender()) : new PasswordResetService(remote);
     }
 
     @Override
     public void close() throws SQLException {
+        if (remote != null) {
+            try { remote.logout(); } catch (IllegalStateException ignored) { /* Server sessions also expire automatically. */ }
+            loggedInUser = null; transactions.clear(); return;
+        }
+        if (loggedInUser != null) {
+            database.recordActivity(loggedInUser.getEmail(), "Session ended", "Closed the accounting application.");
+            loggedInUser = null;
+        }
         database.close();
     }
 
     public void signOut() {
+        if (remote != null) {
+            try { remote.logout(); } catch (IllegalStateException ignored) { /* Clear local access even if offline. */ }
+            loggedInUser = null; transactions.clear(); return;
+        }
+        if (loggedInUser != null) {
+            recordActivity(loggedInUser.getEmail(), "Signed out", "Signed out of the accounting dashboard.");
+        }
         loggedInUser = null;
+        transactions.clear();
+    }
+
+    private static String attemptedUser(String email) {
+        return email == null || email.isBlank() ? "Unknown" : email.trim().toLowerCase(Locale.ROOT);
+    }
+
+    private String currentUser() {
+        if (loggedInUser == null) throw new IllegalStateException("Sign in to continue.");
+        return loggedInUser.getEmail();
+    }
+
+    private void recordActivity(String user, String action, String details) {
+        try {
+            database.recordActivity(user, action, details);
+        } catch (SQLException exception) {
+            throw new IllegalStateException("Could not save the activity log. Please try again.", exception);
+        }
+    }
+
+    public void recordPageView(String page) {
+        if (remote != null) { remote.call("POST", "/activity", java.util.Map.of("page", page)); reloadTransactions(); return; }
+        recordActivity(currentUser(), "Page viewed", "Opened " + page + ".");
+    }
+
+    public List<ActivityLog> getActivityLogs(String search, int limit, int offset) {
+        currentUser();
+        if (remote != null) return remote.logs(search, limit, offset);
+        try {
+            return database.loadActivityLogs(search, limit, offset, currentUser());
+        } catch (SQLException exception) {
+            throw new IllegalStateException("Could not load activity logs. Please try again.", exception);
+        }
     }
 
     public UserAccount getLoggedInUser() {
@@ -104,21 +176,24 @@ public class AccountingEngine implements AutoCloseable {
     }
 
     public void resetDemo() {
-        transactions.clear();
-        nextTxId = 1;
-        addSeed("2026-10-01", "Initial Capital Investment", "Cash", "Owner's Capital", "10000", false);
-        addSeed("2026-10-05", "Purchased Office Supplies on Account", "Office Supplies", "Accounts Payable", "1200", false);
-        addSeed("2026-10-10", "Provided Consulting Services to Client", "Cash", "Service Revenue", "3500", false);
-        addSeed("2026-10-15", "Paid Office Rent Expense", "Rent Expense", "Cash", "1500", false);
+        if (remote != null) throw new IllegalStateException("Demo reset is unavailable online.");
+        resetDemoEntries(currentUser(), false);
+    }
+
+    private void resetDemoEntries(String user, boolean initialSeed) {
+        List<Tx> seeds = List.of(
+                new Tx(1, "2026-10-01", "Initial Capital Investment", "Cash", "Owner's Capital", parseAmount("10000"), false),
+                new Tx(2, "2026-10-05", "Purchased Office Supplies on Account", "Office Supplies", "Accounts Payable", parseAmount("1200"), false),
+                new Tx(3, "2026-10-10", "Provided Consulting Services to Client", "Cash", "Service Revenue", parseAmount("3500"), false),
+                new Tx(4, "2026-10-15", "Paid Office Rent Expense", "Rent Expense", "Cash", parseAmount("1500"), false));
         try {
-            database.resetTransactions(transactions);
+            database.resetTransactions(seeds, user, initialSeed);
+            transactions.clear();
+            transactions.addAll(database.loadTransactions(user));
+            nextTxId = seeds.size() + 1;
         } catch (SQLException exception) {
             throw new IllegalStateException("Could not reset transactions in the accounting database.", exception);
         }
-    }
-
-    private void addSeed(String date, String description, String debit, String credit, String rawAmount, boolean adjustment) {
-        transactions.add(new Tx(nextTxId++, date, description, debit, credit, parseAmount(rawAmount), adjustment));
     }
 
     public Account findAccount(String name) {
@@ -136,9 +211,7 @@ public class AccountingEngine implements AutoCloseable {
 
     public static BigDecimal parseAmount(String raw) throws NumberFormatException {
         String cleaned = raw.replace("$", "").replace(",", "").trim();
-        if (cleaned.isEmpty()) {
-            throw new NumberFormatException("Empty amount");
-        }
+        if (!cleaned.matches("[0-9]{1,15}(\\.[0-9]{1,4})?")) throw new NumberFormatException("Invalid amount");
         return new BigDecimal(cleaned).setScale(2, RoundingMode.HALF_UP);
     }
 
@@ -151,6 +224,11 @@ public class AccountingEngine implements AutoCloseable {
     }
 
     private String recordEntry(String date, String description, String debitAccount, String creditAccount, String rawAmount, boolean adjustment) {
+        String user = currentUser();
+        if (remote != null) {
+            try { remote.call("POST", "/transactions", java.util.Map.of("date", date, "description", description, "debit", debitAccount, "credit", creditAccount, "amount", rawAmount, "adjustment", adjustment)); reloadTransactions(); return null; }
+            catch (IllegalStateException failure) { return failure.getMessage(); }
+        }
         try {
             validateDate(date.trim());
         } catch (DateTimeParseException ex) {
@@ -180,8 +258,8 @@ public class AccountingEngine implements AutoCloseable {
 
         Tx transaction = new Tx(nextTxId++, date.trim(), description.trim(), debitAccount, creditAccount, amount, adjustment);
         try {
-            database.insertTransaction(transaction);
-            transactions.add(0, transaction);
+            int savedId = database.insertTransaction(transaction, user);
+            transactions.add(0, new Tx(savedId, transaction.getDate(), transaction.getDescription(), transaction.getDebit(), transaction.getCredit(), transaction.getAmount(), transaction.isAdjustment()));
             return null;
         } catch (SQLException exception) {
             nextTxId--;
@@ -190,8 +268,10 @@ public class AccountingEngine implements AutoCloseable {
     }
 
     public void deleteTransaction(int id) {
+        if (remote != null) { remote.call("DELETE", "/transactions/" + id, null); reloadTransactions(); return; }
+        String user = currentUser();
         try {
-            database.deleteTransaction(id);
+            database.deleteTransaction(id, user);
             transactions.removeIf(tx -> tx.getId() == id);
             if (transactions.isEmpty()) {
                 nextTxId = 1;

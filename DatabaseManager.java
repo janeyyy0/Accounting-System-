@@ -1,61 +1,192 @@
 import java.math.BigDecimal;
 import java.nio.file.Path;
 import java.sql.Connection;
-import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 public class DatabaseManager implements AutoCloseable {
-    private final String url;
+    private final boolean mysql;
     private Connection connection;
 
     public DatabaseManager() throws SQLException {
-        Path databasePath = Path.of(System.getProperty("accounting.dataDir", "."))
-                .resolve("accounting.db").toAbsolutePath().normalize();
-        url = "jdbc:sqlite:" + databasePath;
-        connection = DriverManager.getConnection(url);
-        initialize();
+        this(DatabaseConfig.load());
+    }
+
+    DatabaseManager(DatabaseConfig config) throws SQLException {
+        this(config, true);
+    }
+
+    DatabaseManager(DatabaseConfig config, boolean migrate) throws SQLException {
+        mysql = config.mysql;
+        connection = config.connect();
+        try {
+            if (!mysql) try (Statement s = connection.createStatement()) { s.execute("PRAGMA busy_timeout=10000"); }
+            if (migrate && !mysql) backupLegacy(config.url);
+            if (migrate) initialize();
+        }
+        catch (SQLException failure) { connection.close(); throw failure; }
+    }
+
+    boolean isMysql() { return mysql; }
+
+    private void backupLegacy(String url) throws SQLException {
+        boolean exists = false, hasOwner = false;
+        try (Statement s = connection.createStatement(); ResultSet r = s.executeQuery("PRAGMA table_info(transactions)")) {
+            while (r.next()) { exists = true; if ("owner_email".equals(r.getString("name"))) hasOwner = true; }
+        }
+        if (exists && !hasOwner && !url.contains(":memory:") && !url.contains("?")) {
+            Path backup = Path.of(url.substring("jdbc:sqlite:".length()) + ".before-accounts-" + java.util.UUID.randomUUID() + ".bak");
+            try (PreparedStatement s = connection.prepareStatement("VACUUM INTO ?")) {
+                s.setString(1, backup.toAbsolutePath().toString()); s.execute();
+            }
+        }
+    }
+
+    public synchronized boolean isHealthy() throws SQLException { return connection.isValid(5); }
+
+    synchronized void saveSession(String hash, String email, long expires) throws SQLException {
+        try (PreparedStatement cleanup = connection.prepareStatement("DELETE FROM api_sessions WHERE expires_at < ?")) {
+            cleanup.setLong(1, System.currentTimeMillis()); cleanup.executeUpdate();
+        }
+        try (PreparedStatement s = connection.prepareStatement("INSERT INTO api_sessions(token_hash,email,expires_at) VALUES (?,?,?)")) {
+            s.setString(1, hash); s.setString(2, email); s.setLong(3, expires); s.executeUpdate();
+        }
+    }
+
+    synchronized String sessionUser(String hash) throws SQLException {
+        try (PreparedStatement s = connection.prepareStatement("SELECT email FROM api_sessions WHERE token_hash = ? AND expires_at > ?")) {
+            s.setString(1, hash); s.setLong(2, System.currentTimeMillis());
+            try (ResultSet r = s.executeQuery()) { return r.next() ? r.getString(1) : null; }
+        }
+    }
+
+    synchronized void revokeSession(String hash) throws SQLException {
+        try (PreparedStatement s = connection.prepareStatement("DELETE FROM api_sessions WHERE token_hash = ?")) {
+            s.setString(1, hash); s.executeUpdate();
+        }
     }
 
     private void initialize() throws SQLException {
         try (Statement statement = connection.createStatement()) {
-            statement.execute("PRAGMA busy_timeout=10000");
+            if (!mysql) statement.execute("PRAGMA busy_timeout=10000");
             statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS users (
-                        email TEXT PRIMARY KEY,
+                        email VARCHAR(254) PRIMARY KEY,
                         password TEXT NOT NULL
                     )
                     """);
             statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS password_resets (
-                        email TEXT PRIMARY KEY,
+                        email VARCHAR(254) PRIMARY KEY,
                         code_hash TEXT NOT NULL,
-                        expires_at INTEGER NOT NULL,
-                        requested_at INTEGER NOT NULL,
+                        expires_at BIGINT NOT NULL,
+                        requested_at BIGINT NOT NULL,
                         attempts INTEGER NOT NULL DEFAULT 0
                     )
                     """);
             statement.executeUpdate("""
                     CREATE TABLE IF NOT EXISTS transactions (
-                        id INTEGER PRIMARY KEY,
+                        id %s,
                         tx_date TEXT NOT NULL,
                         description TEXT NOT NULL,
                         debit_account TEXT NOT NULL,
                         credit_account TEXT NOT NULL,
                         amount TEXT NOT NULL,
-                        adjustment INTEGER NOT NULL
+                        adjustment INTEGER NOT NULL,
+                        owner_email VARCHAR(254) NOT NULL
                     )
-                    """);
+                    """.formatted(mysql ? "INTEGER PRIMARY KEY AUTO_INCREMENT" : "INTEGER PRIMARY KEY"));
+            statement.executeUpdate("""
+                    CREATE TABLE IF NOT EXISTS activity_logs (
+                        id %s,
+                        occurred_at TEXT NOT NULL,
+                        user_email VARCHAR(254) NOT NULL,
+                        action TEXT NOT NULL,
+                        details TEXT NOT NULL
+                    )
+                    """.formatted(mysql ? "BIGINT PRIMARY KEY AUTO_INCREMENT" : "INTEGER PRIMARY KEY AUTOINCREMENT"));
+            statement.executeUpdate("CREATE TABLE IF NOT EXISTS api_sessions (token_hash VARCHAR(64) PRIMARY KEY, email VARCHAR(254) NOT NULL, expires_at BIGINT NOT NULL)");
         }
+        if (!mysql) {
+            boolean hasOwner = false;
+            try (Statement s = connection.createStatement(); ResultSet columns = s.executeQuery("PRAGMA table_info(transactions)")) {
+                while (columns.next()) if ("owner_email".equals(columns.getString("name"))) hasOwner = true;
+            }
+            if (!hasOwner) {
+                try (Statement s = connection.createStatement()) {
+                    s.executeUpdate("ALTER TABLE transactions ADD COLUMN owner_email VARCHAR(254) NOT NULL DEFAULT 'admin@company.com'");
+                }
+            }
+        }
+    }
+
+    @FunctionalInterface
+    private interface DatabaseAction<T> { T run() throws SQLException; }
+
+    // Keep each data change and its history entry in the same commit.
+    private <T> T inTransaction(DatabaseAction<T> action) throws SQLException {
+        connection.setAutoCommit(false);
+        try {
+            T result = action.run();
+            connection.commit();
+            return result;
+        } catch (SQLException | RuntimeException exception) {
+            connection.rollback();
+            throw exception;
+        } finally {
+            connection.setAutoCommit(true);
+        }
+    }
+
+    public synchronized void recordActivity(String user, String action, String details) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(
+                "INSERT INTO activity_logs(occurred_at, user_email, action, details) VALUES (?, ?, ?, ?)")) {
+            statement.setString(1, Instant.now().toString());
+            statement.setString(2, user);
+            statement.setString(3, action);
+            statement.setString(4, details);
+            statement.executeUpdate();
+        }
+    }
+
+    public synchronized List<ActivityLog> loadActivityLogs(String search, int limit, int offset) throws SQLException {
+        return loadActivityLogs(search, limit, offset, "admin@company.com");
+    }
+    public synchronized List<ActivityLog> loadActivityLogs(String search, int limit, int offset, String owner) throws SQLException {
+        if (limit < 1 || limit > 501 || offset < 0) throw new IllegalArgumentException("Invalid activity page.");
+        List<ActivityLog> entries = new ArrayList<>();
+        // Literal substring search: %, _ and quotes in the search box are not SQL wildcards.
+        try (PreparedStatement statement = connection.prepareStatement("""
+                SELECT id, occurred_at, user_email, action, details FROM activity_logs
+                WHERE %s > 0 AND user_email = ?
+                ORDER BY id DESC LIMIT ? OFFSET ?
+                """.formatted(mysql
+                        ? "instr(lower(concat(user_email, ' ', action, ' ', details, ' ', occurred_at)), ?)"
+                        : "instr(lower(user_email || ' ' || action || ' ' || details || ' ' || occurred_at), ?)"))) {
+            statement.setString(1, search == null ? "" : search.trim().toLowerCase(Locale.ROOT));
+            statement.setString(2, owner);
+            statement.setInt(3, limit);
+            statement.setInt(4, offset);
+            try (ResultSet result = statement.executeQuery()) {
+                while (result.next()) {
+                    entries.add(new ActivityLog(result.getLong("id"), Instant.parse(result.getString("occurred_at")),
+                            result.getString("user_email"), result.getString("action"), result.getString("details")));
+                }
+            }
+        }
+        return entries;
     }
 
     public synchronized void ensureAdminUser(String email, String password) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT OR IGNORE INTO users(email, password) VALUES (?, ?)")) {
+                mysql ? "INSERT INTO users(email, password) VALUES (?, ?) ON DUPLICATE KEY UPDATE email = email"
+                        : "INSERT INTO users(email, password) VALUES (?, ?) ON CONFLICT(email) DO NOTHING")) {
             statement.setString(1, email);
             statement.setString(2, password);
             statement.executeUpdate();
@@ -74,12 +205,16 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     public synchronized boolean insertUser(UserAccount user) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT INTO users(email, password) VALUES (?, ?)")) {
-            statement.setString(1, user.getEmail());
-            statement.setString(2, user.getPasswordForDatabase());
-            return statement.executeUpdate() == 1;
-        }
+        return inTransaction(() -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "INSERT INTO users(email, password) VALUES (?, ?)")) {
+                statement.setString(1, user.getEmail());
+                statement.setString(2, user.getPasswordForDatabase());
+                if (statement.executeUpdate() != 1) return false;
+            }
+            recordActivity(user.getEmail(), "Account created", "Created an account and signed in.");
+            return true;
+        });
     }
 
     synchronized boolean userExists(String email) throws SQLException {
@@ -92,20 +227,32 @@ public class DatabaseManager implements AutoCloseable {
     }
 
     synchronized boolean reservePasswordReset(String email, String hash, long now) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("""
-                INSERT INTO password_resets(email, code_hash, expires_at, requested_at, attempts)
-                SELECT email, ?, ?, ?, 0 FROM users WHERE email = ?
-                ON CONFLICT(email) DO UPDATE SET code_hash = excluded.code_hash,
-                    expires_at = excluded.expires_at, requested_at = excluded.requested_at, attempts = 0
-                WHERE password_resets.requested_at <= ?
-                """)) {
-            statement.setString(1, hash);
-            statement.setLong(2, now + PasswordResetService.CODE_LIFETIME);
-            statement.setLong(3, now);
-            statement.setString(4, email);
-            statement.setLong(5, now - PasswordResetService.RESEND_DELAY);
-            return statement.executeUpdate() == 1;
-        }
+        return inTransaction(() -> {
+            if (mysql) {
+                try (PreparedStatement lock = connection.prepareStatement("SELECT email FROM users WHERE email = ? FOR UPDATE")) {
+                    lock.setString(1, email); try (ResultSet row = lock.executeQuery()) { if (!row.next()) return false; }
+                }
+            }
+            try (PreparedStatement existing = connection.prepareStatement("SELECT requested_at FROM password_resets WHERE email = ?")) {
+                existing.setString(1, email);
+                try (ResultSet row = existing.executeQuery()) {
+                    if (row.next() && row.getLong(1) > now - PasswordResetService.RESEND_DELAY) return false;
+                }
+            }
+            try (PreparedStatement remove = connection.prepareStatement("DELETE FROM password_resets WHERE email = ?")) {
+                remove.setString(1, email); remove.executeUpdate();
+            }
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "INSERT INTO password_resets(email, code_hash, expires_at, requested_at, attempts) VALUES (?, ?, ?, ?, 0)")) {
+                statement.setString(1, email); statement.setString(2, hash);
+                statement.setLong(3, now + PasswordResetService.CODE_LIFETIME); statement.setLong(4, now);
+                boolean reserved = statement.executeUpdate() == 1;
+                recordActivity(email, reserved ? "Password reset requested" : "Password reset request rejected",
+                        reserved ? "Requested an email verification code (unverified requester)."
+                                : "Reset request was unavailable or too soon (unverified requester).");
+                return reserved;
+            }
+        });
     }
 
     synchronized void invalidatePasswordReset(String email, String hash) throws SQLException {
@@ -122,7 +269,7 @@ public class DatabaseManager implements AutoCloseable {
         try {
             String hash = null;
             try (PreparedStatement statement = connection.prepareStatement(
-                    "SELECT code_hash FROM password_resets WHERE email = ? AND expires_at > ? AND attempts < ?")) {
+                    "SELECT code_hash FROM password_resets WHERE email = ? AND expires_at > ? AND attempts < ?" + (mysql ? " FOR UPDATE" : ""))) {
                 statement.setString(1, email);
                 statement.setLong(2, now);
                 statement.setInt(3, PasswordResetService.MAX_ATTEMPTS);
@@ -131,7 +278,8 @@ public class DatabaseManager implements AutoCloseable {
                 }
             }
             if (hash == null || hash.isEmpty()) {
-                connection.rollback();
+                recordActivity(email, "Password reset rejected", "No active verification code (unverified requester).");
+                connection.commit();
                 return false;
             }
             if (!Passwords.matches(code, hash)) {
@@ -140,6 +288,7 @@ public class DatabaseManager implements AutoCloseable {
                     statement.setString(1, email);
                     statement.executeUpdate();
                 }
+                recordActivity(email, "Password reset rejected", "Incorrect verification code (unverified requester).");
                 connection.commit();
                 return false;
             }
@@ -152,6 +301,10 @@ public class DatabaseManager implements AutoCloseable {
                 }
             }
             invalidatePasswordReset(email, hash);
+            try (PreparedStatement s = connection.prepareStatement("DELETE FROM api_sessions WHERE email = ?")) {
+                s.setString(1, email); s.executeUpdate();
+            }
+            recordActivity(email, "Password changed", "Password reset completed using email verification.");
             connection.commit();
             return true;
         } catch (SQLException | RuntimeException exception) {
@@ -162,12 +315,13 @@ public class DatabaseManager implements AutoCloseable {
         }
     }
 
-    public synchronized List<Tx> loadTransactions() throws SQLException {
+    public synchronized List<Tx> loadTransactions() throws SQLException { return loadTransactions("admin@company.com"); }
+
+    public synchronized List<Tx> loadTransactions(String owner) throws SQLException {
         List<Tx> transactions = new ArrayList<>();
-        try (Statement statement = connection.createStatement();
-             ResultSet result = statement.executeQuery(
-                     "SELECT id, tx_date, description, debit_account, credit_account, amount, adjustment "
-                             + "FROM transactions ORDER BY id DESC")) {
+        try (PreparedStatement statement = connection.prepareStatement("SELECT * FROM transactions WHERE owner_email = ? ORDER BY id DESC")) {
+            statement.setString(1, owner);
+            try (ResultSet result = statement.executeQuery()) {
             while (result.next()) {
                 transactions.add(new Tx(
                         result.getInt("id"),
@@ -179,51 +333,71 @@ public class DatabaseManager implements AutoCloseable {
                         result.getInt("adjustment") == 1));
             }
         }
+        }
         return transactions;
     }
 
-    public synchronized int insertTransaction(Tx tx) throws SQLException {
+    public synchronized int insertTransaction(Tx tx, String user) throws SQLException {
+        return inTransaction(() -> {
+            int id = insertTransactionRow(tx, user);
+            recordActivity(user, tx.isAdjustment() ? "Adjustment added" : "Transaction added",
+                    ActivityLog.transactionDetails(new Tx(id, tx.getDate(), tx.getDescription(), tx.getDebit(), tx.getCredit(), tx.getAmount(), tx.isAdjustment())));
+            return id;
+        });
+    }
+
+    private int insertTransactionRow(Tx tx, String user) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                "INSERT INTO transactions(id, tx_date, description, debit_account, credit_account, amount, adjustment) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                Statement.RETURN_GENERATED_KEYS)) {
-            statement.setInt(1, tx.getId());
-            statement.setString(2, tx.getDate());
-            statement.setString(3, tx.getDescription());
-            statement.setString(4, tx.getDebit());
-            statement.setString(5, tx.getCredit());
-            statement.setString(6, tx.getAmount().toPlainString());
-            statement.setInt(7, tx.isAdjustment() ? 1 : 0);
-            statement.executeUpdate();
+                "INSERT INTO transactions(tx_date, description, debit_account, credit_account, amount, adjustment, owner_email) VALUES (?, ?, ?, ?, ?, ?, ?)", Statement.RETURN_GENERATED_KEYS)) {
+            statement.setString(1, tx.getDate()); statement.setString(2, tx.getDescription());
+            statement.setString(3, tx.getDebit()); statement.setString(4, tx.getCredit());
+            statement.setString(5, tx.getAmount().toPlainString()); statement.setInt(6, tx.isAdjustment() ? 1 : 0);
+            statement.setString(7, user); statement.executeUpdate();
             try (ResultSet keys = statement.getGeneratedKeys()) {
-                return keys.next() ? keys.getInt(1) : tx.getId();
+                if (!keys.next()) throw new SQLException("No transaction ID returned.");
+                return keys.getInt(1);
             }
         }
     }
 
-    public synchronized void deleteTransaction(int id) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement("DELETE FROM transactions WHERE id = ?")) {
-            statement.setInt(1, id);
-            statement.executeUpdate();
-        }
+    public synchronized void deleteTransaction(int id, String user) throws SQLException {
+        inTransaction(() -> {
+            Tx deleted;
+            try (PreparedStatement statement = connection.prepareStatement("SELECT * FROM transactions WHERE id = ? AND owner_email = ?")) {
+                statement.setInt(1, id);
+                statement.setString(2, user);
+                try (ResultSet result = statement.executeQuery()) {
+                    if (!result.next()) return null;
+                    deleted = new Tx(id, result.getString("tx_date"), result.getString("description"),
+                            result.getString("debit_account"), result.getString("credit_account"),
+                            new BigDecimal(result.getString("amount")), result.getInt("adjustment") == 1);
+                }
+            }
+            try (PreparedStatement statement = connection.prepareStatement("DELETE FROM transactions WHERE id = ? AND owner_email = ?")) {
+                statement.setInt(1, id);
+                statement.setString(2, user);
+                statement.executeUpdate();
+            }
+            recordActivity(user, deleted.isAdjustment() ? "Adjustment deleted" : "Transaction deleted",
+                    ActivityLog.transactionDetails(deleted));
+            return null;
+        });
     }
 
-    public synchronized void resetTransactions(List<Tx> transactions) throws SQLException {
-        connection.setAutoCommit(false);
-        try {
-            try (Statement statement = connection.createStatement()) {
-                statement.executeUpdate("DELETE FROM transactions");
+    public synchronized void resetTransactions(List<Tx> transactions, String user, boolean initialSeed) throws SQLException {
+        inTransaction(() -> {
+            int removed;
+            try (PreparedStatement statement = connection.prepareStatement("DELETE FROM transactions WHERE owner_email = ?")) {
+                statement.setString(1, user);
+                removed = statement.executeUpdate();
             }
             for (Tx tx : transactions) {
-                insertTransaction(tx);
+                insertTransactionRow(tx, user);
             }
-            connection.commit();
-        } catch (SQLException exception) {
-            connection.rollback();
-            throw exception;
-        } finally {
-            connection.setAutoCommit(true);
-        }
+            recordActivity(user, initialSeed ? "Demo initialized" : "Demo reset",
+                    "Replaced " + removed + " entries with " + transactions.size() + " demo entries. Activity history retained.");
+            return null;
+        });
     }
 
     @Override

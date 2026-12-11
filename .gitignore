@@ -4,3 +4,9 @@ target/
 lib/
 dist/
 mail.properties
+*.db
+*.db-*
+*.bak
+.env
+.env.*
+!.env.example

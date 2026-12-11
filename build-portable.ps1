@@ -12,6 +12,7 @@ $buildId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToStri
 $inputDir = Join-Path $projectRoot "target\portable-$buildId"
 $outputDir = Join-Path $projectRoot "dist\portable-$buildId"
 $appDir = Join-Path $outputDir 'AccountingSystem'
+$iconPath = Join-Path $inputDir 'AccountingSystem.ico'
 $sourceDatabase = if ($DatabasePath) {
     [System.IO.Path]::GetFullPath($DatabasePath)
 } else {
@@ -28,13 +29,26 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Maven build failed.' }
     Copy-Item -LiteralPath (Join-Path $projectRoot 'target\accounting-system-1.0.0.jar') -Destination $inputDir
 
+    & $javaExe '-Djava.awt.headless=true' (Join-Path $projectRoot 'scripts\BuildAppIcon.java') `
+        (Join-Path $projectRoot 'src\main\resources\branding\accounting-logo-blue.png') $iconPath
+    if ($LASTEXITCODE -ne 0) { throw 'Windows app icon generation failed.' }
+
     & $jpackageExe --type app-image --name AccountingSystem --app-version 1.0.0 `
         --input $inputDir --main-jar accounting-system-1.0.0.jar --main-class AccountingSystem `
-        --dest $outputDir --add-modules java.desktop,java.sql,java.naming,java.security.sasl,jdk.crypto.ec,jdk.unsupported `
+        --icon $iconPath `
+        --dest $outputDir --add-modules java.desktop,java.sql,java.net.http,java.naming,java.security.sasl,jdk.crypto.ec,jdk.unsupported `
         --jlink-options '--strip-debug --no-man-pages --no-header-files' `
         --java-options '-Daccounting.dataDir=$APPDIR/..'
     if ($LASTEXITCODE -ne 0) { throw 'Portable app packaging failed.' }
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'mail.properties.example') -Destination $appDir
+    @'
+# Copy this file to mail.properties beside AccountingSystem.exe.
+# Enable Google 2-Step Verification and create an App Password:
+# https://myaccount.google.com/apppasswords
+# Use an App Password, not your normal Gmail password.
+gmail.address=
+gmail.appPassword=
+# Keep mail.properties private; do not include it in shared ZIPs.
+'@ | Set-Content -LiteralPath (Join-Path $appDir 'mail.properties.example') -Encoding ASCII
 
     if ($IncludeDatabase) {
         & $javaExe --class-path "$inputDir\*" (Join-Path $projectRoot 'scripts\DatabaseSnapshot.java') `

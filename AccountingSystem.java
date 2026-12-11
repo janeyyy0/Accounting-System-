@@ -16,6 +16,8 @@ public class AccountingSystem {
             S600 = c(0x475569), S500 = c(0x64748B), S400 = c(0x94A3B8), S300 = c(0xCBD5E1),
             S200 = c(0xE2E8F0), S100 = c(0xF1F5F9), S50 = c(0xF8FAFC), WHITE = Color.WHITE,
             BLUE = c(0x2563EB), BLUE_D = c(0x1D4ED8), ROSE = c(0xE11D48);
+    static final Color AUTH_BG = S50, AUTH_TINT = c(0xEFF6FF), AUTH_LINE = S300;
+    static final int AUTH_INPUT_HEIGHT = 48, AUTH_INPUT_ARC = 24;
 
     static final String FAMILY = pickFamily();
     static String pickFamily() {
@@ -84,8 +86,16 @@ public class AccountingSystem {
 
     static class Field extends JTextField {
         final String hint; final boolean boxed;
+        final Color focusColor;
+        final boolean rounded;
         Field(String text, String hint, boolean boxed) {
+            this(text, hint, boxed, null);
+        }
+        Field(String text, String hint, boolean boxed, Color focusColor) {
             super(text); this.hint = hint; this.boxed = boxed;
+            this.focusColor = focusColor == null ? BLUE : focusColor;
+            rounded = boxed && focusColor != null;
+            if (rounded) setOpaque(false);
             setFont(font(Font.PLAIN, 14)); setForeground(S800); setCaretColor(S800);
             if (boxed) {
                 look(false);
@@ -96,11 +106,17 @@ public class AccountingSystem {
             } else { setOpaque(false); setBorder(new EmptyBorder(10, 0, 10, 12)); }
         }
         void look(boolean focus) {
+            if (rounded) {
+                setBackground(focus ? WHITE : AUTH_BG);
+                setBorder(authInputBorder(focusColor, focus, 16));
+                return;
+            }
             setBackground(focus ? WHITE : S50);
-            setBorder(new CompoundBorder(new LineBorder(focus ? BLUE : S300, focus ? 2 : 1, true),
+            setBorder(new CompoundBorder(new LineBorder(focus ? focusColor : S300, focus ? 2 : 1, true),
                     new EmptyBorder(focus ? 9 : 10, focus ? 12 : 13, focus ? 9 : 10, focus ? 12 : 13)));
         }
         @Override protected void paintComponent(Graphics g) {
+            if (rounded) paintInputBackground(this, g);
             super.paintComponent(g);
             if (hint != null && getText().isEmpty()) {
                 g.setColor(S400); g.setFont(getFont());
@@ -247,10 +263,8 @@ public class AccountingSystem {
         JPanel lBox = vbox();
         JPanel brand = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
         brand.setOpaque(false);
-        Round icon = new Round(BLUE, null, 12);
-        icon.setLayout(new GridBagLayout());
-        icon.setPreferredSize(new Dimension(38, 38));
-        icon.add(label("\u03A3", Font.BOLD, 19, WHITE));
+        JLabel icon = new JLabel(new AccountingLogo(38));
+        icon.getAccessibleContext().setAccessibleName("Accounting System logo");
         brand.add(icon);
         brand.add(label("Accounting System", Font.BOLD, 20, WHITE));
         put(lBox, brand);
@@ -270,58 +284,77 @@ public class AccountingSystem {
 
         JPanel right = new JPanel(new GridBagLayout());
         right.setBackground(S50);
-        Round card = new Round(WHITE, S200, 16);
+        right.setBorder(new EmptyBorder(20, 20, 20, 20));
+        Round card = new Round(WHITE, S200, 28);
         card.setLayout(new BoxLayout(card, BoxLayout.Y_AXIS));
         card.setBorder(new EmptyBorder(32, 32, 32, 32));
-        card.setPreferredSize(new Dimension(420, 480));
 
         final boolean[] isCreate = {false};
-        Btn signInTab = new Btn("Sign In", WHITE, S100, S900, S900, null, 8);
-        Btn createTab = new Btn("Create Account", S100, S200, S600, S900, null, 8);
-        JPanel switcher = new JPanel(new GridLayout(1, 2, 6, 0));
-        switcher.setBackground(S100);
+        Btn signInTab = authButton("Sign In", BLUE, BLUE_D, WHITE, 16);
+        Btn createTab = authButton("Create Account", null, AUTH_TINT, S600, 16);
+        Round switcher = new Round(S100, null, 20);
+        switcher.setLayout(new GridLayout(1, 2, 4, 0));
         switcher.setBorder(new EmptyBorder(4, 4, 4, 4));
-        switcher.setMaximumSize(new Dimension(360, 40));
 
-        JLabel titleLbl = label("Welcome back", Font.BOLD, 22, S900);
+        JLabel titleLbl = label("Welcome back", Font.BOLD, 28, S900);
         JLabel subLbl = label("Sign in to open your accounting dashboard.", Font.PLAIN, 13, S500);
-        Field emailF = new Field("admin@company.com", "you@company.com", true);
-        JPasswordField passF = new JPasswordField("password123");
-        passF.setFont(font(Font.PLAIN, 14));
-        passF.setBackground(S50);
-        passF.setForeground(S800);
-        passF.setBorder(new CompoundBorder(new LineBorder(S300, 1, true), new EmptyBorder(10, 13, 10, 13)));
+        Field emailF = new Field(engine.isOnline() ? "" : "admin@company.com", "you@company.com", true, BLUE);
+        emailF.getAccessibleContext().setAccessibleName("Email address");
+        PasswordField passF = new PasswordField(engine.isOnline() ? "" : "password123", "Password", BLUE);
+        JLabel emailLabel = label("Email address", Font.BOLD, 12, S700);
+        emailLabel.setLabelFor(emailF);
+        JLabel passwordLabel = label("Password", Font.BOLD, 12, S700);
+        passwordLabel.setLabelFor(passF);
 
-        JLabel msgLbl = label("", Font.BOLD, 12, ROSE);
-        Btn submitBtn = new Btn("Sign In", BLUE, BLUE_D, WHITE, WHITE, null, 10);
-        submitBtn.setFont(font(Font.BOLD, 14));
+        JTextArea msgLbl = new JTextArea();
+        msgLbl.setEditable(false);
+        msgLbl.setFocusable(false);
+        msgLbl.setOpaque(false);
+        msgLbl.setLineWrap(true);
+        msgLbl.setWrapStyleWord(true);
+        msgLbl.setFont(font(Font.PLAIN, 12));
+        msgLbl.setForeground(ROSE);
+        msgLbl.getAccessibleContext().setAccessibleName("Account status");
+        Btn submitBtn = authButton("Sign In", BLUE, BLUE_D, WHITE, 24);
+        submitBtn.setFont(font(Font.BOLD, 15));
         submitBtn.setBorder(new EmptyBorder(12, 16, 12, 16));
-        submitBtn.setMaximumSize(new Dimension(360, 44));
-        Btn forgotBtn = new Btn("Forgot password?", WHITE, S50, BLUE, BLUE_D, null, 8);
-        forgotBtn.setFont(font(Font.PLAIN, 13));
-        forgotBtn.setBorder(new EmptyBorder(8, 0, 8, 0));
+        Btn forgotBtn = authButton("Forgot password?", null, AUTH_TINT, BLUE, 8);
+        forgotBtn.hoverFg = BLUE_D;
+        forgotBtn.setFont(font(Font.PLAIN, 12));
+        forgotBtn.setBorder(new EmptyBorder(2, 6, 2, 6));
         forgotBtn.addActionListener(e -> new PasswordResetDialog(
                 SwingUtilities.getWindowAncestor(card), engine.passwordResetService(), emailF.getText(), () -> {
                     passF.setText("");
+                    passF.hidePassword();
                     msgLbl.setForeground(c(0x047857));
                     msgLbl.setText("Password updated. You can now sign in.");
                 }).setVisible(true));
 
         Runnable syncMode = () -> {
+            passF.hidePassword();
             if (!isCreate[0]) {
                 titleLbl.setText("Welcome back");
                 subLbl.setText("Sign in to open your accounting dashboard.");
                 submitBtn.setText("Sign In");
-                signInTab.fill = WHITE; createTab.fill = S100;
             } else {
                 titleLbl.setText("Create an account");
                 subLbl.setText("Register to start managing your ledger.");
                 submitBtn.setText("Create Account");
-                signInTab.fill = S100; createTab.fill = WHITE;
             }
+            signInTab.fill = isCreate[0] ? null : BLUE;
+            createTab.fill = isCreate[0] ? BLUE : null;
+            signInTab.hover = isCreate[0] ? AUTH_TINT : BLUE_D;
+            createTab.hover = isCreate[0] ? BLUE_D : AUTH_TINT;
+            signInTab.fg = isCreate[0] ? S600 : WHITE;
+            createTab.fg = isCreate[0] ? WHITE : S600;
+            signInTab.hoverFg = isCreate[0] ? BLUE_D : WHITE;
+            createTab.hoverFg = isCreate[0] ? WHITE : BLUE_D;
+            signInTab.setFont(font(isCreate[0] ? Font.PLAIN : Font.BOLD, 13));
+            createTab.setFont(font(isCreate[0] ? Font.BOLD : Font.PLAIN, 13));
             msgLbl.setText("");
             msgLbl.setForeground(ROSE);
             forgotBtn.setVisible(!isCreate[0]);
+            card.revalidate();
             switcher.repaint();
         };
 
@@ -332,47 +365,113 @@ public class AccountingSystem {
             msgLbl.setForeground(ROSE);
             String email = emailF.getText().trim();
             String pass = new String(passF.getPassword());
-            if (!isCreate[0]) {
-                if (!engine.signIn(email, pass)) {
-                    msgLbl.setText("Invalid email or password.");
-                    return;
+            try {
+                if (!isCreate[0]) {
+                    if (!engine.signIn(email, pass)) {
+                        msgLbl.setText("Invalid email or password.");
+                        return;
+                    }
+                } else {
+                    if (!engine.signUp(email, pass)) {
+                        msgLbl.setText("Use a valid email and a password of 8–128 characters.");
+                        return;
+                    }
                 }
-            } else {
-                if (!engine.signUp(email, pass)) {
-                    msgLbl.setText("Enter a valid email, password (4+ chars), and unique address.");
-                    return;
-                }
+                passF.setText("");
+                passF.hidePassword();
+                refresh();
+                rootLayout.show(rootContainer, "APP");
+            } catch (IllegalStateException exception) {
+                msgLbl.setText(exception.getMessage());
             }
-            passF.setText("");
-            refresh();
-            rootLayout.show(rootContainer, "APP");
         };
 
         submitBtn.addActionListener(authAction);
         passF.addActionListener(authAction);
+        emailF.addActionListener(e -> passF.requestFocusInWindow());
 
         switcher.add(signInTab);
         switcher.add(createTab);
-        put(card, switcher);
-        card.add(Box.createVerticalStrut(20));
-        put(card, titleLbl);
-        card.add(Box.createVerticalStrut(4));
-        put(card, subLbl);
-        card.add(Box.createVerticalStrut(18));
-        put(card, labeled("Email", emailF));
-        card.add(Box.createVerticalStrut(12));
-        put(card, labeled("Password", passF));
-        card.add(Box.createVerticalStrut(10));
-        put(card, msgLbl);
-        card.add(Box.createVerticalStrut(12));
-        put(card, submitBtn);
+        authRow(card, titleLbl, 36);
         card.add(Box.createVerticalStrut(6));
-        put(card, forgotBtn);
+        authRow(card, subLbl, 20);
+        card.add(Box.createVerticalStrut(24));
+        authRow(card, switcher, 44);
+        card.add(Box.createVerticalStrut(24));
+        authRow(card, emailLabel, 18);
+        card.add(Box.createVerticalStrut(8));
+        authRow(card, emailF, AUTH_INPUT_HEIGHT);
+        card.add(Box.createVerticalStrut(20));
+        JPanel passwordHeading = new JPanel(new BorderLayout());
+        passwordHeading.setOpaque(false);
+        passwordHeading.add(passwordLabel, BorderLayout.WEST);
+        passwordHeading.add(forgotBtn, BorderLayout.EAST);
+        authRow(card, passwordHeading, 24);
+        card.add(Box.createVerticalStrut(8));
+        authRow(card, passF, AUTH_INPUT_HEIGHT);
+        card.add(Box.createVerticalStrut(10));
+        // Reserve room for feedback so switching modes and validation keep the layout steady.
+        authRow(card, msgLbl, 36);
+        card.add(Box.createVerticalStrut(10));
+        authRow(card, submitBtn, 48);
+        syncMode.run();
 
         right.add(card);
         wrap.add(left);
         wrap.add(right);
         return wrap;
+    }
+
+    private static void authRow(JPanel card, JComponent row, int height) {
+        Dimension size = new Dimension(372, height);
+        row.setPreferredSize(size);
+        row.setMinimumSize(size);
+        row.setMaximumSize(size);
+        put(card, row);
+    }
+
+    static Border authInputBorder(Color accent, boolean focused, int rightInset) {
+        return new AbstractBorder() {
+            @Override public Insets getBorderInsets(Component component) { return new Insets(11, 16, 11, rightInset); }
+            @Override public Insets getBorderInsets(Component component, Insets insets) {
+                insets.set(11, 16, 11, rightInset);
+                return insets;
+            }
+            @Override public void paintBorder(Component component, Graphics graphics, int x, int y, int width, int height) {
+                Graphics2D g = (Graphics2D) graphics.create();
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g.setColor(focused ? accent : AUTH_LINE);
+                g.setStroke(new BasicStroke(focused ? 2 : 1));
+                g.drawRoundRect(x + 1, y + 1, width - 3, height - 3, AUTH_INPUT_ARC, AUTH_INPUT_ARC);
+                g.dispose();
+            }
+        };
+    }
+
+    static void paintInputBackground(JComponent field, Graphics graphics) {
+        Graphics2D g = (Graphics2D) graphics.create();
+        g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setColor(field.getBackground());
+        g.fillRoundRect(1, 1, field.getWidth() - 2, field.getHeight() - 2, AUTH_INPUT_ARC, AUTH_INPUT_ARC);
+        g.dispose();
+    }
+
+    private static Btn authButton(String text, Color fill, Color hover, Color foreground, int arc) {
+        Btn button = new Btn(text, fill, hover, foreground, foreground, null, arc) {
+            @Override protected void paintComponent(Graphics graphics) {
+                super.paintComponent(graphics);
+                if (hasFocus()) {
+                    Graphics2D g = (Graphics2D) graphics.create();
+                    g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    g.setColor(fg);
+                    g.setStroke(new BasicStroke(2));
+                    g.drawRoundRect(3, 3, getWidth() - 7, getHeight() - 7, arc, arc);
+                    g.dispose();
+                }
+            }
+        };
+        button.setFont(font(Font.BOLD, 14));
+        return button;
     }
 
     JComponent build() {
@@ -400,6 +499,7 @@ public class AccountingSystem {
             Btn b = new Btn(names[i], null, null, S600, S900, null, 10);
             b.tab = true; b.setBorder(new EmptyBorder(9, 14, 9, 14)); b.setFont(font(Font.PLAIN, 13));
             b.addActionListener(e -> {
+                if (!perform(() -> engine.recordPageView(names[idx]))) return;
                 for (int j = 0; j < tabs.size(); j++) { tabs.get(j).active = j == idx; tabs.get(j).setFont(font(j == idx ? Font.BOLD : Font.PLAIN, 13)); }
                 cl.show(content, names[idx]); tabBar.revalidate(); tabBar.repaint();
             });
@@ -429,24 +529,38 @@ public class AccountingSystem {
     JComponent header() {
         JPanel h = new JPanel(new BorderLayout()); h.setBackground(S900); h.setBorder(new EmptyBorder(14, 24, 14, 24));
         JPanel left = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0)); left.setOpaque(false);
-        Round icon = new Round(BLUE, null, 12); icon.setLayout(new GridBagLayout()); icon.setPreferredSize(new Dimension(38, 38));
-        icon.add(label("\u03A3", Font.BOLD, 19, WHITE)); left.add(icon);
+        JLabel icon = new JLabel(new AccountingLogo(38));
+        icon.getAccessibleContext().setAccessibleName("Accounting System logo"); left.add(icon);
         JPanel t = vbox(); put(t, label("Accounting System", Font.BOLD, 20, WHITE)); put(t, label("Financial Management & Ledger Dashboard", Font.PLAIN, 12, S400));
         left.add(t); h.add(left, BorderLayout.WEST);
 
         JPanel right = new JPanel(new FlowLayout(FlowLayout.RIGHT, 12, 0)); right.setOpaque(false);
         Round chip = new Round(S800, S700, 10); chip.setLayout(new GridBagLayout()); chip.setBorder(new EmptyBorder(7, 12, 7, 12));
         chip.add(label(LocalDate.now().toString(), Font.PLAIN, 12, S300)); right.add(chip);
-        Btn reset = new Btn("Reset Demo", S800, S700, S300, WHITE, S700, 10);
-        reset.setFont(font(Font.PLAIN, 12)); reset.setBorder(new EmptyBorder(8, 14, 8, 14));
-        reset.addActionListener(e -> { engine.resetDemo(); refresh(); });
-        right.add(reset);
+        Btn logs = new Btn("Activity Logs", S800, S700, S300, WHITE, S700, 10);
+        logs.setFont(font(Font.PLAIN, 12)); logs.setBorder(new EmptyBorder(8, 14, 8, 14));
+        logs.addActionListener(e -> {
+            if (perform(() -> engine.recordPageView("Activity Logs"))) {
+                new ActivityLogDialog(SwingUtilities.getWindowAncestor(rootContainer), engine).setVisible(true);
+            }
+        });
+        right.add(logs);
         Btn logout = new Btn("Sign Out", S800, S700, S300, WHITE, S700, 10);
         logout.setFont(font(Font.PLAIN, 12)); logout.setBorder(new EmptyBorder(8, 14, 8, 14));
-        logout.addActionListener(e -> { engine.signOut(); rootLayout.show(rootContainer, "AUTH"); });
+        logout.addActionListener(e -> { if (perform(engine::signOut)) rootLayout.show(rootContainer, "AUTH"); });
         right.add(logout);
         h.add(right, BorderLayout.EAST);
         return h;
+    }
+
+    private boolean perform(Runnable action) {
+        try {
+            action.run();
+            return true;
+        } catch (IllegalStateException exception) {
+            JOptionPane.showMessageDialog(rootContainer, exception.getMessage(), "Action could not be completed", JOptionPane.ERROR_MESSAGE);
+            return false;
+        }
     }
 
     JLabel card(JPanel row, String title, String sub, Color tint, Color accent, String glyph) {
@@ -586,8 +700,7 @@ public class AccountingSystem {
             @Override public void mouseClicked(MouseEvent e) {
                 int col = t.columnAtPoint(e.getPoint()), row = t.rowAtPoint(e.getPoint());
                 if (col == 6 && row >= 0 && row < txIds.size()) {
-                    engine.deleteTransaction(txIds.get(row));
-                    refresh();
+                    if (perform(() -> engine.deleteTransaction(txIds.get(row)))) refresh();
                 }
             }
         });
@@ -711,8 +824,7 @@ public class AccountingSystem {
             @Override public void mouseClicked(MouseEvent e) {
                 int col = t.columnAtPoint(e.getPoint()), row = t.rowAtPoint(e.getPoint());
                 if (col == 6 && row >= 0 && row < adjIds.size()) {
-                    engine.deleteTransaction(adjIds.get(row));
-                    refresh();
+                    if (perform(() -> engine.deleteTransaction(adjIds.get(row)))) refresh();
                 }
             }
         });
@@ -886,8 +998,22 @@ public class AccountingSystem {
         System.setProperty("swing.aatext", "true");
         SwingUtilities.invokeLater(() -> {
             JFrame f = new JFrame("Accounting System");
-            f.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-            f.setContentPane(new AccountingSystem().build());
+            f.setIconImages(AccountingLogo.windowIcons());
+            AccountingSystem app = new AccountingSystem();
+            f.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+            f.addWindowListener(new WindowAdapter() {
+                @Override public void windowClosing(WindowEvent event) {
+                    try {
+                        app.engine.close();
+                        f.dispose();
+                        System.exit(0);
+                    } catch (java.sql.SQLException exception) {
+                        JOptionPane.showMessageDialog(f, "Could not save session activity. Please try closing again.",
+                                "Unable to close", JOptionPane.ERROR_MESSAGE);
+                    }
+                }
+            });
+            f.setContentPane(app.build());
             f.setSize(1240, 900); f.setMinimumSize(new Dimension(960, 640));
             f.setLocationRelativeTo(null); f.setVisible(true);
         });

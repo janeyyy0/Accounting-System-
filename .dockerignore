@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!pom.xml
+!*.java
+!src/
+!src/main/
+!src/main/resources/
+!src/main/resources/**

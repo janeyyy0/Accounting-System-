@@ -13,6 +13,7 @@ final class PasswordResetService {
     private final DatabaseManager database;
     private final ResetEmailSender sender;
     private final Clock clock;
+    private RemoteApi remote;
     private final SecureRandom random = new SecureRandom();
 
     static class ResetException extends Exception {
@@ -21,6 +22,11 @@ final class PasswordResetService {
 
     PasswordResetService(DatabaseManager database, ResetEmailSender sender) {
         this(database, sender, Clock.systemUTC());
+    }
+
+    PasswordResetService(RemoteApi remote) {
+        this(null, null, Clock.systemUTC());
+        this.remote = remote;
     }
 
     PasswordResetService(DatabaseManager database, ResetEmailSender sender, Clock clock) {
@@ -48,8 +54,13 @@ final class PasswordResetService {
 
     void requestCode(String email) throws ResetException {
         email = normalize(email);
+        if (remote != null) {
+            try { remote.call("POST", "/auth/reset/request", java.util.Map.of("email", email)); return; }
+            catch (IllegalStateException e) { throw new ResetException(e.getMessage()); }
+        }
         try {
             if (!database.userExists(email)) {
+                database.recordActivity(email, "Password reset request rejected", "Email is not registered (unverified requester).");
                 throw new ResetException("This email isn't registered in the system. Go back to sign in and choose Create Account first.");
             }
             sender.checkConfiguration();
@@ -62,6 +73,7 @@ final class PasswordResetService {
                 sender.sendCode(email, code);
             } catch (ResetException exception) {
                 database.invalidatePasswordReset(email, hash);
+                database.recordActivity(email, "Password reset email failed", "Could not send the verification email (unverified requester).");
                 throw exception;
             }
         } catch (SQLException exception) {
@@ -71,6 +83,10 @@ final class PasswordResetService {
 
     boolean resetPassword(String email, String code, String newPassword) throws ResetException {
         email = normalize(email);
+        if (remote != null) {
+            try { return remote.call("POST", "/auth/reset/complete", java.util.Map.of("email", email, "code", code, "password", newPassword)).getAsJsonObject().get("ok").getAsBoolean(); }
+            catch (IllegalStateException e) { throw new ResetException(e.getMessage()); }
+        }
         if (newPassword == null || newPassword.length() < 8 || newPassword.length() > 128) {
             throw new ResetException("Use a new password between 8 and 128 characters.");
         }
