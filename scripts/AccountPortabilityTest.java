@@ -1,6 +1,7 @@
 import java.nio.file.*;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 class AccountPortabilityTest {
@@ -44,6 +45,8 @@ class AccountPortabilityTest {
                 PasswordResetService recovery = freshEngine.passwordResetService();
                 recovery.requestCode("existing@example.com"); // Public API returns a generic response; no real mail configuration in this test.
                 checks++;
+                for (int wait = 0; wait < 100 && resetCode.get() == null; wait++) TimeUnit.MILLISECONDS.sleep(10);
+                check(resetCode.get() != null, "Reset code was not generated");
                 check(!recovery.resetPassword("existing@example.com", "654321", "new-cloud-password"), "Invalid reset code accepted");
                 try (DatabaseManager db = new DatabaseManager()) { check(!db.userExists("existing@example.com"), "Invalid reset code cached account access"); }
                 check(recovery.resetPassword("existing@example.com", resetCode.get(), "new-cloud-password"), "Cloud recovery failed on a fresh build");

@@ -101,17 +101,8 @@ public final class AccountingServer implements AutoCloseable {
                     send(exchange, 200, Map.of("token", bearer, "email", email, "role", db.isAdministrator(email) ? "ADMIN" : "USER")); return;
                 }
                 if (method.equals("POST") && path.equals("/api/auth/reset/request")) {
-                    try { new PasswordResetService(db, emailSender).requestCode(text(body, "email", 254)); }
-                    catch (PasswordResetService.ResetException failure) {
-                        Throwable cause = failure.getCause();
-                        System.err.println("Password reset request failed: " + failure.getMessage()
-                                + (cause == null ? "" : " Cause: " + cause.getClass().getSimpleName() + ": " + cause.getMessage()));
-                        if (failure.getMessage().startsWith("Could not send the email.")
-                                || failure.getMessage().startsWith("Gmail rejected the sender login.")
-                                || failure.getMessage().startsWith("Email is not configured.")) {
-                            send(exchange, 503, Map.of("error", failure.getMessage())); return;
-                        }
-                    }
+                    String email = text(body, "email", 254);
+                    requestResetEmail(email);
                     send(exchange, 200, Map.of("ok", true)); return;
                 }
                 if (method.equals("POST") && path.equals("/api/auth/reset/complete")) {
@@ -165,6 +156,18 @@ public final class AccountingServer implements AutoCloseable {
             System.err.println("API request failed: " + failure.getClass().getSimpleName());
             send(exchange, 503, Map.of("error", "Service unavailable. Please try again."));
         } finally { exchange.close(); }
+    }
+
+    private void requestResetEmail(String email) {
+        executor.submit(() -> {
+            try (DatabaseManager resetDb = new DatabaseManager(config, false)) {
+                new PasswordResetService(resetDb, emailSender).requestCode(email);
+            } catch (PasswordResetService.ResetException | SQLException failure) {
+                Throwable cause = failure.getCause();
+                System.err.println("Password reset request failed: " + failure.getMessage()
+                        + (cause == null ? "" : " Cause: " + cause.getClass().getSimpleName() + ": " + cause.getMessage()));
+            }
+        });
     }
 
     private static String text(JsonObject body, String key, int limit) {

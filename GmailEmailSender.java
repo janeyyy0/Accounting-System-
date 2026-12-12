@@ -49,9 +49,9 @@ final class GmailEmailSender implements ResetEmailSender {
         props.setProperty("mail.smtp.host", "smtp.gmail.com");
         props.setProperty("mail.smtp.auth", "true");
         props.setProperty("mail.smtp.ssl.checkserveridentity", "true");
-        props.setProperty("mail.smtp.connectiontimeout", "15000");
-        props.setProperty("mail.smtp.timeout", "15000");
-        props.setProperty("mail.smtp.writetimeout", "15000");
+        props.setProperty("mail.smtp.connectiontimeout", "5000");
+        props.setProperty("mail.smtp.timeout", "5000");
+        props.setProperty("mail.smtp.writetimeout", "5000");
         return props;
     }
 
