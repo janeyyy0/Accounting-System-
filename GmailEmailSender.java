@@ -47,9 +47,7 @@ final class GmailEmailSender implements ResetEmailSender {
     static Properties smtpProperties() {
         Properties props = new Properties();
         props.setProperty("mail.smtp.host", "smtp.gmail.com");
-        props.setProperty("mail.smtp.port", "465");
         props.setProperty("mail.smtp.auth", "true");
-        props.setProperty("mail.smtp.ssl.enable", "true");
         props.setProperty("mail.smtp.ssl.checkserveridentity", "true");
         props.setProperty("mail.smtp.connectiontimeout", "15000");
         props.setProperty("mail.smtp.timeout", "15000");
@@ -74,17 +72,26 @@ final class GmailEmailSender implements ResetEmailSender {
     @Override
     public void sendCode(String recipient, String code) throws PasswordResetService.ResetException {
         Settings settings = settings();
-        Session session = Session.getInstance(smtpProperties());
-        try (var transport = session.getTransport("smtp")) {
-            MimeMessage message = message(session, settings.address(), recipient, code);
-            transport.connect("smtp.gmail.com", 465, settings.address(), settings.password());
-            transport.sendMessage(message, message.getAllRecipients());
-        } catch (AuthenticationFailedException exception) {
-            throw new PasswordResetService.ResetException(
-                    "Gmail rejected the sender login. Check the Google App Password in mail.properties.");
-        } catch (MessagingException exception) {
-            throw new PasswordResetService.ResetException(
-                    "Could not send the email. Check your internet connection and Gmail settings, then try again in a minute.");
+        MessagingException failure = null;
+        for (int port : new int[]{465, 587}) {
+            Properties properties = smtpProperties();
+            properties.setProperty("mail.smtp.port", Integer.toString(port));
+            properties.setProperty(port == 465 ? "mail.smtp.ssl.enable" : "mail.smtp.starttls.enable", "true");
+            properties.setProperty(port == 587 ? "mail.smtp.starttls.required" : "mail.smtp.ssl.required", "true");
+            Session session = Session.getInstance(properties);
+            try (var transport = session.getTransport("smtp")) {
+                MimeMessage message = message(session, settings.address(), recipient, code);
+                transport.connect("smtp.gmail.com", port, settings.address(), settings.password());
+                transport.sendMessage(message, message.getAllRecipients());
+                return;
+            } catch (AuthenticationFailedException exception) {
+                throw new PasswordResetService.ResetException(
+                        "Gmail rejected the sender login. Check the Google App Password in mail.properties.", exception);
+            } catch (MessagingException exception) {
+                failure = exception;
+            }
         }
+        throw new PasswordResetService.ResetException(
+                "Could not send the email. Check your internet connection and Gmail settings, then try again in a minute.", failure);
     }
 }

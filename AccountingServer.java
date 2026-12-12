@@ -103,7 +103,9 @@ public final class AccountingServer implements AutoCloseable {
                 if (method.equals("POST") && path.equals("/api/auth/reset/request")) {
                     try { new PasswordResetService(db, emailSender).requestCode(text(body, "email", 254)); }
                     catch (PasswordResetService.ResetException failure) {
-                        System.err.println("Password reset request failed: " + failure.getMessage());
+                        Throwable cause = failure.getCause();
+                        System.err.println("Password reset request failed: " + failure.getMessage()
+                                + (cause == null ? "" : " Cause: " + cause.getClass().getSimpleName() + ": " + cause.getMessage()));
                         if (failure.getMessage().startsWith("Could not send the email.")
                                 || failure.getMessage().startsWith("Gmail rejected the sender login.")
                                 || failure.getMessage().startsWith("Email is not configured.")) {

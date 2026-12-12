@@ -14,14 +14,32 @@ final class PasswordResetService {
     private final ResetEmailSender sender;
     private final Clock clock;
     private RemoteApi remote;
+    private String defaultCloudUrl;
     private final SecureRandom random = new SecureRandom();
 
     static class ResetException extends Exception {
         ResetException(String message) { super(message); }
+        ResetException(String message, Throwable cause) { super(message, cause); }
     }
 
     PasswordResetService(DatabaseManager database, ResetEmailSender sender) {
         this(database, sender, Clock.systemUTC());
+    }
+
+    PasswordResetService(DatabaseManager database, ResetEmailSender sender, String defaultCloudUrl) {
+        this(database, sender, Clock.systemUTC()); this.defaultCloudUrl = defaultCloudUrl;
+    }
+
+    private RemoteApi recoveryApi(String email) throws ResetException {
+        if (remote != null) return remote;
+        if (defaultCloudUrl == null || defaultCloudUrl.isBlank()) return null;
+        try {
+            synchronized (database) {
+                String linked = database.sync.linkedUrl(email);
+                if (linked != null || !database.userExists(email)) return new RemoteApi(linked == null ? defaultCloudUrl : linked);
+            }
+            return null;
+        } catch (SQLException e) { throw new ResetException("Could not check your account on this device."); }
     }
 
     PasswordResetService(RemoteApi remote) {
@@ -54,14 +72,15 @@ final class PasswordResetService {
 
     void requestCode(String email) throws ResetException {
         email = normalize(email);
-        if (remote != null) {
-            try { remote.call("POST", "/auth/reset/request", java.util.Map.of("email", email)); return; }
+        RemoteApi recovery = recoveryApi(email);
+        if (recovery != null) {
+            try { recovery.call("POST", "/auth/reset/request", java.util.Map.of("email", email)); return; }
             catch (IllegalStateException e) { throw new ResetException(e.getMessage()); }
         }
         try {
             if (!database.userExists(email)) {
                 database.recordActivity(email, "Password reset request rejected", "Email is not registered (unverified requester).");
-                throw new ResetException("This email isn't registered in the system. Go back to sign in and choose Create Account first.");
+                throw new ResetException("This account was not found on this device. If you used an older app folder, keep its accounting.db to restore local-only access.");
             }
             sender.checkConfiguration();
             String code = String.format(Locale.ROOT, "%06d", random.nextInt(1_000_000));
@@ -83,15 +102,21 @@ final class PasswordResetService {
 
     boolean resetPassword(String email, String code, String newPassword) throws ResetException {
         email = normalize(email);
-        if (remote != null) {
-            try { return remote.call("POST", "/auth/reset/complete", java.util.Map.of("email", email, "code", code, "password", newPassword)).getAsJsonObject().get("ok").getAsBoolean(); }
-            catch (IllegalStateException e) { throw new ResetException(e.getMessage()); }
-        }
         if (newPassword == null || newPassword.length() < 8 || newPassword.length() > 128) {
             throw new ResetException("Use a new password between 8 and 128 characters.");
         }
         if (code == null || !code.trim().matches("[0-9]{6}")) {
             throw new ResetException("Enter the six-digit code from your email.");
+        }
+        RemoteApi recovery = recoveryApi(email);
+        if (recovery != null) {
+            try {
+                boolean verified = recovery.call("POST", "/auth/reset/complete", java.util.Map.of("email", email, "code", code.trim(), "password", newPassword))
+                        .getAsJsonObject().get("ok").getAsBoolean();
+                if (verified && database != null) database.rememberCloudAccount(email, newPassword, recovery.url());
+                return verified;
+            } catch (IllegalStateException e) { throw new ResetException(e.getMessage()); }
+            catch (SQLException e) { throw new ResetException("Your cloud password changed, but could not be saved here. Sign in with the new password to retry."); }
         }
         try {
             return database.completePasswordReset(email, code.trim(), newPassword, clock.millis());
