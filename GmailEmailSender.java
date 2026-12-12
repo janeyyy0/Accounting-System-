@@ -15,7 +15,7 @@ import java.util.Date;
 import java.util.Properties;
 
 final class GmailEmailSender implements ResetEmailSender {
-    private record Settings(String address, String password, boolean resend) {}
+    private record Settings(String address, String password, boolean sendGrid) {}
 
     @Override
     public void checkConfiguration() throws PasswordResetService.ResetException {
@@ -34,14 +34,14 @@ final class GmailEmailSender implements ResetEmailSender {
         }
         String address = setting("ACCOUNTING_GMAIL_ADDRESS", "gmail.address", "gmail.address", config).trim();
         String password = setting("ACCOUNTING_GMAIL_APP_PASSWORD", "gmail.appPassword", "gmail.appPassword", config).replace(" ", "");
-        String resendKey = setting("RESEND_API_KEY", "resend.apiKey", "resend.apiKey", config);
-        String resendFrom = setting("RESEND_FROM_ADDRESS", "resend.fromAddress", "resend.fromAddress", config).trim();
-        if (!PasswordResetService.validEmail(address) || (resendKey.isBlank() && password.isBlank())) {
+        String sendGridKey = setting("SENDGRID_API_KEY", "sendgrid.apiKey", "sendgrid.apiKey", config);
+        String sendGridFrom = setting("SENDGRID_FROM_ADDRESS", "sendgrid.fromAddress", "sendgrid.fromAddress", config).trim();
+        if (!PasswordResetService.validEmail(address) || (sendGridKey.isBlank() && password.isBlank())) {
             throw new PasswordResetService.ResetException(
-                    "Email is not configured. Add a Resend API key or Gmail sender credentials.");
+                    "Email is not configured. Add a SendGrid API key or Gmail sender credentials.");
         }
-        return new Settings(resendFrom.isBlank() ? address : resendFrom, resendKey.isBlank() ? password : resendKey,
-                !resendKey.isBlank());
+        return new Settings(sendGridFrom.isBlank() ? address : sendGridFrom,
+                sendGridKey.isBlank() ? password : sendGridKey, !sendGridKey.isBlank());
     }
 
     private static String setting(String environment, String alternateEnvironment, String key, Properties config) {
@@ -79,28 +79,31 @@ final class GmailEmailSender implements ResetEmailSender {
     @Override
     public void sendCode(String recipient, String code) throws PasswordResetService.ResetException {
         Settings settings = settings();
-        if (!settings.resend()) {
+        if (!settings.sendGrid()) {
             sendWithSmtp(settings, recipient, code);
             return;
         }
-        sendWithResend(settings, recipient, code);
+        sendWithSendGrid(settings, recipient, code);
     }
 
-    private void sendWithResend(Settings settings, String recipient, String code)
+    private void sendWithSendGrid(Settings settings, String recipient, String code)
             throws PasswordResetService.ResetException {
         try {
             String body = ApiJson.GSON.toJson(java.util.Map.of(
-                    "from", settings.address(),
-                    "to", java.util.List.of(recipient),
+                    "from", java.util.Map.of("email", settings.address()),
+                    "personalizations", java.util.List.of(java.util.Map.of(
+                            "to", java.util.List.of(java.util.Map.of("email", recipient)))),
                     "subject", "Accounting System - password reset code",
-                    "text", "Your Accounting System password reset code is:\n\n" + code
-                            + "\n\nThis code expires in 10 minutes and can be used once."
-                            + "\nEnter it in the app where you requested the reset."
-                            + "\nIf you did not request this, ignore this email. Your password has not changed.\n"));
+                    "content", java.util.List.of(java.util.Map.of(
+                            "type", "text/plain",
+                            "value", "Your Accounting System password reset code is:\n\n" + code
+                                    + "\n\nThis code expires in 10 minutes and can be used once."
+                                    + "\nEnter it in the app where you requested the reset."
+                                    + "\nIf you did not request this, ignore this email. Your password has not changed.\n"))));
             HttpResponse<String> response = HttpClient.newBuilder()
                     .connectTimeout(java.time.Duration.ofSeconds(5))
                     .build()
-                    .send(HttpRequest.newBuilder(URI.create("https://api.resend.com/emails"))
+                    .send(HttpRequest.newBuilder(URI.create("https://api.sendgrid.com/v3/mail/send"))
                             .timeout(java.time.Duration.ofSeconds(10))
                             .header("Authorization", "Bearer " + settings.password())
                             .header("Content-Type", "application/json")
@@ -108,7 +111,7 @@ final class GmailEmailSender implements ResetEmailSender {
                             .build(), HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() >= 300) {
                 throw new PasswordResetService.ResetException(
-                        "The email provider rejected the reset message. Check the Resend API key and verified sender.");
+                        "The email provider rejected the reset message. Check the SendGrid API key and verified sender.");
             }
         } catch (InterruptedException exception) {
             Thread.currentThread().interrupt();
