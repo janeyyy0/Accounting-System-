@@ -15,13 +15,19 @@ import java.util.concurrent.*;
 public final class AccountingServer implements AutoCloseable {
     private final DatabaseConfig config;
     private final HttpServer server;
+    private final ResetEmailSender emailSender;
     private final ExecutorService executor = new ThreadPoolExecutor(4, 8, 60, TimeUnit.SECONDS,
             new ArrayBlockingQueue<>(128), new ThreadPoolExecutor.CallerRunsPolicy());
     private final Map<String, long[]> attempts = new HashMap<>();
     private static final SecureRandom RANDOM = new SecureRandom();
 
     AccountingServer(DatabaseConfig config, int port) throws Exception {
+        this(config, port, new GmailEmailSender());
+    }
+
+    AccountingServer(DatabaseConfig config, int port, ResetEmailSender emailSender) throws Exception {
         this.config = config;
+        this.emailSender = emailSender;
         try (DatabaseManager db = new DatabaseManager(config)) {
             if (!db.isHealthy()) throw new SQLException("Database unavailable.");
             String initialPassword = System.getenv("ACCOUNTING_ADMIN_PASSWORD");
@@ -95,14 +101,19 @@ public final class AccountingServer implements AutoCloseable {
                     send(exchange, 200, Map.of("token", bearer, "email", email, "role", db.isAdministrator(email) ? "ADMIN" : "USER")); return;
                 }
                 if (method.equals("POST") && path.equals("/api/auth/reset/request")) {
-                    try { engine.passwordResetService().requestCode(text(body, "email", 254)); }
+                    try { new PasswordResetService(db, emailSender).requestCode(text(body, "email", 254)); }
                     catch (PasswordResetService.ResetException failure) {
                         System.err.println("Password reset request failed: " + failure.getMessage());
+                        if (failure.getMessage().startsWith("Could not send the email.")
+                                || failure.getMessage().startsWith("Gmail rejected the sender login.")
+                                || failure.getMessage().startsWith("Email is not configured.")) {
+                            send(exchange, 503, Map.of("error", failure.getMessage())); return;
+                        }
                     }
                     send(exchange, 200, Map.of("ok", true)); return;
                 }
                 if (method.equals("POST") && path.equals("/api/auth/reset/complete")) {
-                    boolean ok = engine.passwordResetService().resetPassword(text(body, "email", 254), text(body, "code", 6), text(body, "password", 128));
+                    boolean ok = new PasswordResetService(db, emailSender).resetPassword(text(body, "email", 254), text(body, "code", 6), text(body, "password", 128));
                     send(exchange, 200, Map.of("ok", ok)); return;
                 }
                 String authorization = exchange.getRequestHeaders().getFirst("Authorization");
