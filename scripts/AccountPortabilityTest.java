@@ -54,6 +54,17 @@ class AccountPortabilityTest {
                 freshEngine.syncService().syncWithAppSignIn(); freshEngine.refreshAfterSync(freshEngine.syncService());
                 check(freshEngine.getTransactions().size() == 1, "Recovery lost the cloud ledger");
                 check(cloud.authenticate("login", "existing@example.com", "new-cloud-password"), "Recovery did not change cloud password");
+
+                // A linked account with local credentials keeps the older direct-Gmail recovery path.
+                AtomicReference<String> localCode = new AtomicReference<>();
+                try (AccountingEngine localEngine = new AccountingEngine()) {
+                    PasswordResetService localRecovery = new PasswordResetService(
+                            new DatabaseManager(), (recipient, code) -> localCode.set(code), url);
+                    localRecovery.requestCode("existing@example.com");
+                    check(localCode.get() != null, "Linked local account did not use direct Gmail recovery");
+                    check(localRecovery.resetPassword("existing@example.com", localCode.get(), "local-recovered-password"),
+                            "Linked local account recovery failed");
+                }
             }
         } finally {
             System.clearProperty("accounting.apiUrl"); System.clearProperty("accounting.syncEnabled");

@@ -36,7 +36,7 @@ final class PasswordResetService {
         try {
             synchronized (database) {
                 String linked = database.sync.linkedUrl(email);
-                if (linked != null || !database.userExists(email)) return new RemoteApi(linked == null ? defaultCloudUrl : linked);
+                if (!database.userExists(email)) return new RemoteApi(linked == null ? defaultCloudUrl : linked);
             }
             return null;
         } catch (SQLException e) { throw new ResetException("Could not check your account on this device."); }
