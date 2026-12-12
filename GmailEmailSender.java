@@ -5,13 +5,17 @@ import jakarta.mail.Session;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
 import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Date;
 import java.util.Properties;
 
 final class GmailEmailSender implements ResetEmailSender {
-    private record Settings(String address, String password) {}
+    private record Settings(String address, String password, boolean resend) {}
 
     @Override
     public void checkConfiguration() throws PasswordResetService.ResetException {
@@ -30,11 +34,14 @@ final class GmailEmailSender implements ResetEmailSender {
         }
         String address = setting("ACCOUNTING_GMAIL_ADDRESS", "gmail.address", "gmail.address", config).trim();
         String password = setting("ACCOUNTING_GMAIL_APP_PASSWORD", "gmail.appPassword", "gmail.appPassword", config).replace(" ", "");
-        if (!PasswordResetService.validEmail(address) || password.isBlank()) {
+        String resendKey = setting("RESEND_API_KEY", "resend.apiKey", "resend.apiKey", config);
+        String resendFrom = setting("RESEND_FROM_ADDRESS", "resend.fromAddress", "resend.fromAddress", config).trim();
+        if (!PasswordResetService.validEmail(address) || (resendKey.isBlank() && password.isBlank())) {
             throw new PasswordResetService.ResetException(
-                    "Email is not configured. Add the sender's Gmail address and Google App Password to mail.properties.");
+                    "Email is not configured. Add a Resend API key or Gmail sender credentials.");
         }
-        return new Settings(address, password);
+        return new Settings(resendFrom.isBlank() ? address : resendFrom, resendKey.isBlank() ? password : resendKey,
+                !resendKey.isBlank());
     }
 
     private static String setting(String environment, String alternateEnvironment, String key, Properties config) {
@@ -72,6 +79,48 @@ final class GmailEmailSender implements ResetEmailSender {
     @Override
     public void sendCode(String recipient, String code) throws PasswordResetService.ResetException {
         Settings settings = settings();
+        if (!settings.resend()) {
+            sendWithSmtp(settings, recipient, code);
+            return;
+        }
+        sendWithResend(settings, recipient, code);
+    }
+
+    private void sendWithResend(Settings settings, String recipient, String code)
+            throws PasswordResetService.ResetException {
+        try {
+            String body = ApiJson.GSON.toJson(java.util.Map.of(
+                    "from", settings.address(),
+                    "to", java.util.List.of(recipient),
+                    "subject", "Accounting System - password reset code",
+                    "text", "Your Accounting System password reset code is:\n\n" + code
+                            + "\n\nThis code expires in 10 minutes and can be used once."
+                            + "\nEnter it in the app where you requested the reset."
+                            + "\nIf you did not request this, ignore this email. Your password has not changed.\n"));
+            HttpResponse<String> response = HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofSeconds(5))
+                    .build()
+                    .send(HttpRequest.newBuilder(URI.create("https://api.resend.com/emails"))
+                            .timeout(java.time.Duration.ofSeconds(10))
+                            .header("Authorization", "Bearer " + settings.password())
+                            .header("Content-Type", "application/json")
+                            .POST(HttpRequest.BodyPublishers.ofString(body))
+                            .build(), HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() >= 300) {
+                throw new PasswordResetService.ResetException(
+                        "The email provider rejected the reset message. Check the Resend API key and verified sender.");
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new PasswordResetService.ResetException("Could not send the email. The request was interrupted.");
+        } catch (IOException exception) {
+            throw new PasswordResetService.ResetException(
+                    "Could not send the email. Check the email provider connection and try again.", exception);
+        }
+    }
+
+    private void sendWithSmtp(Settings settings, String recipient, String code)
+            throws PasswordResetService.ResetException {
         MessagingException failure = null;
         for (int port : new int[]{465, 587}) {
             Properties properties = smtpProperties();
