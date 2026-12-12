@@ -4,18 +4,25 @@ import jakarta.mail.MessagingException;
 import jakarta.mail.Session;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
+import com.google.gson.JsonObject;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Base64;
 import java.util.Date;
 import java.util.Properties;
 
 final class GmailEmailSender implements ResetEmailSender {
-    private record Settings(String address, String password, boolean sendGrid) {}
+    private enum Delivery { SMTP, SEND_GRID, GMAIL_API }
+    private record Settings(String address, String credential, Delivery delivery,
+                            String clientId, String clientSecret, String refreshToken) {}
 
     @Override
     public void checkConfiguration() throws PasswordResetService.ResetException {
@@ -36,12 +43,18 @@ final class GmailEmailSender implements ResetEmailSender {
         String password = setting("ACCOUNTING_GMAIL_APP_PASSWORD", "gmail.appPassword", "gmail.appPassword", config).replace(" ", "");
         String sendGridKey = setting("SENDGRID_API_KEY", "sendgrid.apiKey", "sendgrid.apiKey", config);
         String sendGridFrom = setting("SENDGRID_FROM_ADDRESS", "sendgrid.fromAddress", "sendgrid.fromAddress", config).trim();
-        if (!PasswordResetService.validEmail(address) || (sendGridKey.isBlank() && password.isBlank())) {
+        String clientId = setting("GMAIL_OAUTH_CLIENT_ID", "gmail.oauthClientId", "gmail.oauthClientId", config);
+        String clientSecret = setting("GMAIL_OAUTH_CLIENT_SECRET", "gmail.oauthClientSecret", "gmail.oauthClientSecret", config);
+        String refreshToken = setting("GMAIL_OAUTH_REFRESH_TOKEN", "gmail.oauthRefreshToken", "gmail.oauthRefreshToken", config);
+        boolean oauth = !clientId.isBlank() && !clientSecret.isBlank() && !refreshToken.isBlank();
+        if (!PasswordResetService.validEmail(address) || (!oauth && sendGridKey.isBlank() && password.isBlank())) {
             throw new PasswordResetService.ResetException(
-                    "Email is not configured. Add a SendGrid API key or Gmail sender credentials.");
+                    "Email is not configured. Add Gmail OAuth credentials, a SendGrid API key, or Gmail sender credentials.");
         }
-        return new Settings(sendGridFrom.isBlank() ? address : sendGridFrom,
-                sendGridKey.isBlank() ? password : sendGridKey, !sendGridKey.isBlank());
+        if (oauth) return new Settings(address, "", Delivery.GMAIL_API, clientId, clientSecret, refreshToken);
+        if (!sendGridKey.isBlank()) return new Settings(sendGridFrom.isBlank() ? address : sendGridFrom,
+                sendGridKey, Delivery.SEND_GRID, "", "", "");
+        return new Settings(address, password, Delivery.SMTP, "", "", "");
     }
 
     private static String setting(String environment, String alternateEnvironment, String key, Properties config) {
@@ -79,11 +92,67 @@ final class GmailEmailSender implements ResetEmailSender {
     @Override
     public void sendCode(String recipient, String code) throws PasswordResetService.ResetException {
         Settings settings = settings();
-        if (!settings.sendGrid()) {
-            sendWithSmtp(settings, recipient, code);
-            return;
+        switch (settings.delivery()) {
+            case GMAIL_API -> sendWithGmailApi(settings, recipient, code);
+            case SEND_GRID -> sendWithSendGrid(settings, recipient, code);
+            case SMTP -> sendWithSmtp(settings, recipient, code);
         }
-        sendWithSendGrid(settings, recipient, code);
+    }
+
+    private void sendWithGmailApi(Settings settings, String recipient, String code)
+            throws PasswordResetService.ResetException {
+        HttpClient client = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(5)).build();
+        try {
+            String tokenBody = "client_id=" + encode(settings.clientId())
+                    + "&client_secret=" + encode(settings.clientSecret())
+                    + "&refresh_token=" + encode(settings.refreshToken())
+                    + "&grant_type=refresh_token";
+            HttpResponse<String> tokenResponse = client.send(HttpRequest.newBuilder(
+                            URI.create("https://oauth2.googleapis.com/token"))
+                    .timeout(java.time.Duration.ofSeconds(10))
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .POST(HttpRequest.BodyPublishers.ofString(tokenBody))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            JsonObject tokenJson = ApiJson.GSON.fromJson(tokenResponse.body(), JsonObject.class);
+            if (tokenResponse.statusCode() >= 300 || tokenJson == null || !tokenJson.has("access_token")) {
+                throw new PasswordResetService.ResetException(
+                        "Gmail OAuth rejected the refresh token. Reauthorize the Gmail sender and update the Railway variables.");
+            }
+            String accessToken = tokenJson.get("access_token").getAsString();
+            String body = ApiJson.GSON.toJson(java.util.Map.of("raw", rawMessage(settings.address(), recipient, code)));
+            HttpResponse<String> sendResponse = client.send(HttpRequest.newBuilder(
+                            URI.create("https://gmail.googleapis.com/gmail/v1/users/me/messages/send"))
+                    .timeout(java.time.Duration.ofSeconds(10))
+                    .header("Authorization", "Bearer " + accessToken)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString(body))
+                    .build(), HttpResponse.BodyHandlers.ofString());
+            if (sendResponse.statusCode() >= 300) {
+                throw new PasswordResetService.ResetException(
+                        "Gmail rejected the reset message. Verify Gmail API access and the sender account.");
+            }
+        } catch (InterruptedException exception) {
+            Thread.currentThread().interrupt();
+            throw new PasswordResetService.ResetException("Could not send the email. The request was interrupted.");
+        } catch (IOException | com.google.gson.JsonParseException exception) {
+            throw new PasswordResetService.ResetException(
+                    "Could not send the email through Gmail API. Check the OAuth configuration and try again.", exception);
+        } catch (MessagingException exception) {
+            throw new PasswordResetService.ResetException("Could not create the Gmail reset message.", exception);
+        }
+    }
+
+    private static String rawMessage(String sender, String recipient, String code) throws MessagingException, IOException {
+        Session session = Session.getInstance(new Properties());
+        MimeMessage message = message(session, sender, recipient, code);
+        try (ByteArrayOutputStream output = new ByteArrayOutputStream()) {
+            message.writeTo(output);
+            return Base64.getUrlEncoder().withoutPadding().encodeToString(output.toByteArray());
+        }
+    }
+
+    private static String encode(String value) {
+        return URLEncoder.encode(value, StandardCharsets.UTF_8);
     }
 
     private void sendWithSendGrid(Settings settings, String recipient, String code)
@@ -105,7 +174,7 @@ final class GmailEmailSender implements ResetEmailSender {
                     .build()
                     .send(HttpRequest.newBuilder(URI.create("https://api.sendgrid.com/v3/mail/send"))
                             .timeout(java.time.Duration.ofSeconds(10))
-                            .header("Authorization", "Bearer " + settings.password())
+                            .header("Authorization", "Bearer " + settings.credential())
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString(body))
                             .build(), HttpResponse.BodyHandlers.ofString());
@@ -133,7 +202,7 @@ final class GmailEmailSender implements ResetEmailSender {
             Session session = Session.getInstance(properties);
             try (var transport = session.getTransport("smtp")) {
                 MimeMessage message = message(session, settings.address(), recipient, code);
-                transport.connect("smtp.gmail.com", port, settings.address(), settings.password());
+                transport.connect("smtp.gmail.com", port, settings.address(), settings.credential());
                 transport.sendMessage(message, message.getAllRecipients());
                 return;
             } catch (AuthenticationFailedException exception) {
