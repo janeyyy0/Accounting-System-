@@ -28,8 +28,8 @@ final class GmailEmailSender implements ResetEmailSender {
                 throw new PasswordResetService.ResetException("Cannot read mail.properties. Check the email settings file.");
             }
         }
-        String address = setting("ACCOUNTING_GMAIL_ADDRESS", "gmail.address", config).trim();
-        String password = setting("ACCOUNTING_GMAIL_APP_PASSWORD", "gmail.appPassword", config).replace(" ", "");
+        String address = setting("ACCOUNTING_GMAIL_ADDRESS", "gmail.address", "gmail.address", config).trim();
+        String password = setting("ACCOUNTING_GMAIL_APP_PASSWORD", "gmail.appPassword", "gmail.appPassword", config).replace(" ", "");
         if (!PasswordResetService.validEmail(address) || password.isBlank()) {
             throw new PasswordResetService.ResetException(
                     "Email is not configured. Add the sender's Gmail address and Google App Password to mail.properties.");
@@ -37,8 +37,10 @@ final class GmailEmailSender implements ResetEmailSender {
         return new Settings(address, password);
     }
 
-    private static String setting(String environment, String key, Properties config) {
+    private static String setting(String environment, String alternateEnvironment, String key, Properties config) {
         String value = System.getenv(environment);
+        if (value != null && !value.isBlank()) return value;
+        value = System.getenv(alternateEnvironment);
         return value == null || value.isBlank() ? config.getProperty(key, "") : value;
     }
 

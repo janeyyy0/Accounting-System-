@@ -22,7 +22,16 @@ public final class AccountingServer implements AutoCloseable {
 
     AccountingServer(DatabaseConfig config, int port) throws Exception {
         this.config = config;
-        try (DatabaseManager db = new DatabaseManager(config)) { if (!db.isHealthy()) throw new SQLException("Database unavailable."); }
+        try (DatabaseManager db = new DatabaseManager(config)) {
+            if (!db.isHealthy()) throw new SQLException("Database unavailable.");
+            String initialPassword = System.getenv("ACCOUNTING_ADMIN_PASSWORD");
+            if (!db.userExists(AccessPolicy.ADMIN_EMAIL) && initialPassword != null && !initialPassword.isBlank()) {
+                if (initialPassword.length() < 12 || initialPassword.length() > 128)
+                    throw new IllegalArgumentException("ACCOUNTING_ADMIN_PASSWORD must contain 12-128 characters.");
+                db.ensureAdminUser(AccessPolicy.ADMIN_EMAIL, Passwords.hash(initialPassword));
+                db.recordActivity(AccessPolicy.ADMIN_EMAIL, "Administrator provisioned", "Created the designated administrator through server configuration.");
+            }
+        }
         server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 64);
         server.setExecutor(executor);
         server.createContext("/", this::handle);
@@ -75,16 +84,21 @@ public final class AccountingServer implements AutoCloseable {
                 if (method.equals("POST") && (path.equals("/api/auth/login") || path.equals("/api/auth/register"))) {
                     String email = text(body, "email", 254).trim().toLowerCase(Locale.ROOT);
                     String password = text(body, "password", 128);
+                    if (path.endsWith("register") && AccessPolicy.reservedAdmin(email)) {
+                        send(exchange, 403, Map.of("error", "This administrator account is managed by the server owner.")); return;
+                    }
                     boolean accepted = path.endsWith("register") ? engine.signUp(email, password) : engine.signIn(email, password);
                     if (!accepted) { send(exchange, 401, Map.of("error", "Invalid credentials or registration details. New passwords need 8–128 characters.")); return; }
                     byte[] token = new byte[32]; RANDOM.nextBytes(token);
                     String bearer = Base64.getUrlEncoder().withoutPadding().encodeToString(token);
                     db.saveSession(hash(bearer), email, System.currentTimeMillis() + 8 * 3600_000L);
-                    send(exchange, 200, Map.of("token", bearer, "email", email)); return;
+                    send(exchange, 200, Map.of("token", bearer, "email", email, "role", db.isAdministrator(email) ? "ADMIN" : "USER")); return;
                 }
                 if (method.equals("POST") && path.equals("/api/auth/reset/request")) {
                     try { engine.passwordResetService().requestCode(text(body, "email", 254)); }
-                    catch (PasswordResetService.ResetException ignored) { /* Do not reveal account existence. */ }
+                    catch (PasswordResetService.ResetException failure) {
+                        System.err.println("Password reset request failed: " + failure.getMessage());
+                    }
                     send(exchange, 200, Map.of("ok", true)); return;
                 }
                 if (method.equals("POST") && path.equals("/api/auth/reset/complete")) {
@@ -118,6 +132,13 @@ public final class AccountingServer implements AutoCloseable {
                     send(exchange, 200, Map.of("ok", true));
                 } else if (method.equals("POST") && path.equals("/api/activity")) {
                     engine.recordPageView(text(body, "page", 100)); send(exchange, 200, Map.of("ok", true));
+                } else if (method.equals("GET") && path.equals("/api/admin/activity")) {
+                    if (!db.isAdministrator(owner)) { send(exchange, 403, Map.of("error", "Administrator access is required.")); return; }
+                    Map<String, String> query = query(exchange);
+                    var logs = db.loadAllActivityLogs(owner, query.getOrDefault("search", ""),
+                            Integer.parseInt(query.getOrDefault("limit", "100")), Integer.parseInt(query.getOrDefault("offset", "0")));
+                    db.recordActivity(owner, "Administrator activity viewed", "Viewed cloud activity across accounts.");
+                    send(exchange, 200, logs);
                 } else if (method.equals("GET") && path.equals("/api/activity")) {
                     Map<String, String> query = query(exchange);
                     send(exchange, 200, engine.getActivityLogs(query.getOrDefault("search", ""),

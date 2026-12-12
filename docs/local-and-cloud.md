@@ -1,16 +1,16 @@
 # Local SQLite and Railway MySQL
 
-Without `ACCOUNTING_API_URL`, the desktop opens local SQLite and can optionally link that account to the cloud for offline sync. With `ACCOUNTING_API_URL` set, it uses the original direct API mode, which requires internet. Only the backend has MySQL credentials. For offline use, choose the local desktop and **Link / Sign In to Cloud**, or use the packaged **Start Synced.cmd** launcher.
+The desktop saves to SQLite and automatically syncs using the normal app login. Its public Railway address is bundled with the application; users never enter a server URL, database credentials, or a second cloud login. Open **AccountingSystem.exe** directly, or **Start Synced.cmd**. **Start Local.cmd** explicitly disables sync, including for previously linked accounts. With `ACCOUNTING_API_URL` set, the original direct API mode remains available and requires internet. Only the backend has MySQL credentials.
 
 ## Offline sync
 
 1. Deploy this version of the backend first. It adds `/api/sync` and creates sync metadata without replacing existing cloud transactions.
-2. Open **Start Synced.cmd**, or launch the local desktop with `ACCOUNTING_SYNC_URL=https://your-api.up.railway.app` and `ACCOUNTING_API_URL` unset. The sync URL only prefills the link form; it never uploads without account linking.
-3. Sign into your local account. For a new device, create a local account with the same email as your cloud account. Local and cloud passwords may differ.
-4. Click **Link / Sign In to Cloud**, verify the backend URL, and enter that email's cloud password. If the cloud account does not exist, select **Create this account in the cloud**. This explicitly combines that account's local and cloud entries. Other accounts are unaffected.
-5. Keep the app open. It syncs immediately after linking, every 30 seconds while the dashboard is visible, and when you click **Sync Now**. The status shows pending changes and the last completed sync. Work continues in SQLite during outages, with automatic retry when the connection returns.
+2. Open **AccountingSystem.exe**. The server connection is already configured; no setup dialog is needed.
+3. Sign into your local account normally. For a new device, create a local account with the same email and password as your cloud account.
+4. Sync reuses that login in the background. If the local ledger has never been linked and the cloud account is missing, it creates the matching cloud account with the same credentials. Existing cloud accounts are never overwritten: a password mismatch pauses sync while preserving local work. Use matching passwords in the normal app and cloud accounts; password changes are not synchronized. Users only see **Sync Now**, sync status and conflict review when needed.
+5. Keep the app open. It syncs immediately after app sign-in, every 30 seconds while the dashboard is visible, and when you click **Sync Now**. The status shows pending changes and the last completed sync. Work continues in SQLite during outages, with automatic retry when the connection returns.
 
-Cloud passwords and bearer tokens are not stored on disk. After restarting the app, signing out, resetting the cloud password, or the eight-hour session expiry, sign into cloud again to resume sync. Offline local sign-in remains available. Closing the app does not wait for a final upload; pending changes survive restart. A plain local launch also resumes an existing link after cloud sign-in. Direct online mode remains available separately.
+The supplied app password is retained only in memory during the signed-in session and cleared on sign-out/close; plaintext passwords and bearer tokens are never saved on disk. It renews an expired cloud session automatically using that login. After a restart, the normal app login prepares sync again. A changed cloud password pauses sync instead of granting access or replacing the cloud account. Offline local sign-in remains available. Closing the app does not wait for a final upload; pending changes survive restart. A plain local launch also resumes an existing link after normal app sign-in. Direct online mode remains available separately.
 
 Entries get stable UUIDs independent of each device's integer IDs. Adds and deletions commit with their sync metadata, and deletions retain tombstones. Uploads use durable operation IDs and server revision checks, so retrying an interrupted upload does not duplicate it. Changes made locally during an upload remain pending. Conflicts retain both versions until **Review Conflicts** offers **Keep Local**, **Keep Cloud**, or **Decide Later**. A second remote change after review still requires another version check. The current UI has no entry-edit form; the protocol also checks updates submitted through sync.
 
@@ -22,15 +22,32 @@ Each account has its own transactions, adjustments, reports and activity history
 
 ## Existing local data
 
+### Administrator activity access
+
+`admin@company.com` is the designated administrator. On first deployment of this version, the database migration assigns `ADMIN` to that existing account and `USER` to other accounts, without changing passwords or transactions. A fresh local database creates the usual local administrator. Roles are stored in each database and are not accepted from registration or sync payloads.
+
+Open **Activity Logs** while signed in as admin. The dialog offers **All accounts** or **My activity**, with separate **Cloud** and **This device** sources. Cloud is the default administrator view when sync is enabled. It shows cloud sign-ins, cloud ledger changes and sync audit records across accounts. Historical local-only events are not uploaded; choose **This device** for those. Regular users can only request their own history. Reading cloud activity does not upload pending local ledger entries.
+
+The protected `/api/admin/activity` route checks the authenticated session and stored role on every request. Administrator audit access is read-only: transaction access, changes and deletion remain restricted to the account's own ledger. Cloud administrator audit reads are logged.
+
+Public registration reserves `admin@company.com`; it cannot create or claim this administrator identity. If this account already exists on Railway, deploying the updated backend promotes it automatically and keeps its existing password. If it is absent, the server owner can set the private Railway variable `ACCOUNTING_ADMIN_PASSWORD` (12-128 characters) and redeploy to provision it. The variable is used only when the account is absent; it never resets an existing password. Do not put it in the desktop or repository. The app's normal login must match this cloud account's password for automatic sync and cloud audit access.
+
+The one-time role migration does not undo an explicit later database role revocation. Deploy the backend update and restart the desktop to enable this feature.
+
 On the first local launch after this update, the app creates a consistent `accounting.db.before-accounts-<id>.bak` snapshot before adding ledger ownership. Existing transactions keep their IDs and amounts and are assigned to `admin@company.com`, as requested. New accounts start empty. Demo transactions are no longer inserted automatically. Existing local users and passwords remain usable; the cloud server never seeds a default administrator or demo data.
 
-Keep the backup until you have checked the migrated ledger. The update uploads ledger entries only after you explicitly link that local account to cloud. Do not point an older app version at the migrated database.
+Keep the backup until you have checked the migrated ledger. The desktop uploads that account's entries after normal app sign-in and successful cloud authentication. Use **Start Local.cmd** to keep all work on the device. Do not point an older app version at the migrated database.
+
+## Developer connection configuration
+
+The public default endpoint is in `DesktopConfig.java`. Packaging with `build-portable.ps1 -SyncUrl https://your-api.up.railway.app` embeds an alternate default in the EXE configuration; it also configures the optional launchers. No database secrets are included. Advanced process overrides are `accounting.syncUrl` / `ACCOUNTING_SYNC_URL`; `accounting.syncEnabled=false` / `ACCOUNTING_SYNC_ENABLED=false` disable sync even if that ledger was previously linked. Existing linked accounts keep their saved server to avoid mixing ledgers when an application default changes. End users do not need any of these settings.
 
 ## Run the desktop locally
 
 ```powershell
 mvn package
 Remove-Item Env:ACCOUNTING_API_URL -ErrorAction SilentlyContinue
+$env:ACCOUNTING_SYNC_ENABLED = 'false' # Explicit local-only mode
 java -cp 'target/classes;lib/*' AccountingSystem
 ```
 
@@ -58,7 +75,7 @@ For API testing without MySQL, set `ACCOUNTING_SERVER_LOCAL=true` and launch `Ac
 3. Add backend variable `MYSQL_URL=${{MySQL.MYSQL_URL}}` (adjust `MySQL` if the database service has a different name). `DATABASE_URL` also works and takes precedence. JDBC URLs may use separate `DATABASE_USER` and `DATABASE_PASSWORD` variables.
 4. Keep `DATABASE_SSL_MODE=REQUIRED` or use `VERIFY_IDENTITY` with the provider's trusted certificate configuration. For a provider that does not support TLS, only disable it deliberately on its private network. Do not disable verification on a public database connection.
 5. Set the healthcheck path to `/health` in Railway service settings. The app binds to `0.0.0.0` and reads Railway's `PORT`. Generate an HTTPS domain for the backend service.
-6. If password recovery is needed, set `ACCOUNTING_GMAIL_ADDRESS` and `ACCOUNTING_GMAIL_APP_PASSWORD` on the backend. They are not desktop settings in online mode. Confirm your Railway service allows the SMTP connection, then test recovery before giving users the URL.
+6. If password recovery is needed, set `ACCOUNTING_GMAIL_ADDRESS` and `ACCOUNTING_GMAIL_APP_PASSWORD` on the backend. They are not desktop settings in synced or direct online mode. Confirm your Railway service allows the SMTP connection, then test recovery before giving users the URL. For local-only mode, copy `mail.properties.example` to `mail.properties` beside `AccountingSystem.exe` instead.
 7. In the desktop launch environment set `ACCOUNTING_API_URL=https://your-api.up.railway.app`. Use the service root URL, without `/api`. Restart the desktop and create an account.
 
 The Docker context excludes databases, `.env`, mail credentials, build archives and Git history. No cloud resources are created by building this repository.
@@ -79,6 +96,7 @@ The initial server uses bounded request workers and one JDBC connection per requ
 | GET | `/api/sync` | Own ledger entries and deletion markers with stable UUIDs and revisions |
 | POST | `/api/sync` | Own entry mutation with `uid`, `baseRevision`, `operation`, `deleted`, `transaction`; returns `accepted` and current `entry` |
 | GET | `/api/activity?search=&limit=100&offset=0` | Own history, maximum 501 rows per page |
+| GET | `/api/admin/activity?search=&limit=100&offset=0` | Administrator-only cross-account history, maximum 501 rows per page |
 | POST | `/api/activity` | Page-view event with `page` string |
 
 Send JSON with `Content-Type: application/json`. Protected routes require `Authorization: Bearer <token>`. Transaction amounts are decimal strings; balances and reports continue to use `BigDecimal` in the desktop.
@@ -91,6 +109,8 @@ javac --release 17 -cp 'target/classes;lib/*' -d target/cloud-test-classes scrip
 java -Djava.awt.headless=true -cp 'target/classes;target/cloud-test-classes;lib/*' CloudModeTest
 javac --release 17 -cp 'target/classes;lib/*' -d target/sync-test-classes scripts/SyncTest.java
 java -Djava.awt.headless=true -cp 'target/classes;target/sync-test-classes;lib/*' SyncTest
+javac --release 17 -cp 'target/classes;lib/*' -d target/admin-test-classes scripts/AdminAccessTest.java
+java -Djava.awt.headless=true -cp 'target/classes;target/admin-test-classes;lib/*' AdminAccessTest
 ```
 
 These tests use disposable local databases under `target`, and check migration backups, ledger isolation, forged owners, cross-account deletes, exact amounts, session invalidation, and the real HTTP desktop transport. To also run against MySQL, set `ACCOUNTING_TEST_MYSQL_URL` to a **dedicated disposable test schema**, never your live database. The CI workflow runs that MySQL path with a MySQL 8.4 service.
