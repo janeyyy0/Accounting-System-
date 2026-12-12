@@ -117,6 +117,17 @@ public class DatabaseManager implements AutoCloseable {
                     """.formatted(mysql ? "BIGINT PRIMARY KEY AUTO_INCREMENT" : "INTEGER PRIMARY KEY AUTOINCREMENT"));
             statement.executeUpdate("CREATE TABLE IF NOT EXISTS api_sessions (token_hash VARCHAR(64) PRIMARY KEY, email VARCHAR(254) NOT NULL, expires_at BIGINT NOT NULL)");
         }
+        boolean hasRole = false;
+        try (ResultSet columns = connection.getMetaData().getColumns(connection.getCatalog(), null, "users", null)) {
+            while (columns.next()) if ("role".equalsIgnoreCase(columns.getString("COLUMN_NAME"))) hasRole = true;
+        }
+        if (!hasRole) {
+            try (Statement s = connection.createStatement()) { s.executeUpdate("ALTER TABLE users ADD COLUMN role VARCHAR(16) NOT NULL DEFAULT 'USER'"); }
+            // Upgrade the designated existing account once, preserving its password and ledger.
+            try (PreparedStatement s = connection.prepareStatement("UPDATE users SET role='ADMIN' WHERE email=?")) {
+                s.setString(1, AccessPolicy.ADMIN_EMAIL); s.executeUpdate();
+            }
+        }
         if (!mysql) {
             boolean hasOwner = false;
             try (Statement s = connection.createStatement(); ResultSet columns = s.executeQuery("PRAGMA table_info(transactions)")) {
@@ -163,20 +174,39 @@ public class DatabaseManager implements AutoCloseable {
         return loadActivityLogs(search, limit, offset, "admin@company.com");
     }
     public synchronized List<ActivityLog> loadActivityLogs(String search, int limit, int offset, String owner) throws SQLException {
+        if (owner == null) throw new IllegalArgumentException("An account is required.");
+        return queryActivityLogs(search, limit, offset, owner);
+    }
+
+    synchronized boolean isAdministrator(String email) throws SQLException {
+        if (!AccessPolicy.reservedAdmin(email)) return false;
+        try (PreparedStatement s = connection.prepareStatement("SELECT role FROM users WHERE email=?")) {
+            s.setString(1, email);
+            try (ResultSet r = s.executeQuery()) { return r.next() && "ADMIN".equals(r.getString(1)); }
+        }
+    }
+
+    synchronized List<ActivityLog> loadAllActivityLogs(String actor, String search, int limit, int offset) throws SQLException {
+        if (!isAdministrator(actor)) throw new SecurityException("Administrator access is required.");
+        return queryActivityLogs(search, limit, offset, null);
+    }
+
+    private List<ActivityLog> queryActivityLogs(String search, int limit, int offset, String owner) throws SQLException {
         if (limit < 1 || limit > 501 || offset < 0) throw new IllegalArgumentException("Invalid activity page.");
         List<ActivityLog> entries = new ArrayList<>();
         // Literal substring search: %, _ and quotes in the search box are not SQL wildcards.
         try (PreparedStatement statement = connection.prepareStatement("""
                 SELECT id, occurred_at, user_email, action, details FROM activity_logs
-                WHERE %s > 0 AND user_email = ?
+                WHERE %s > 0 %s
                 ORDER BY id DESC LIMIT ? OFFSET ?
                 """.formatted(mysql
                         ? "instr(lower(concat(user_email, ' ', action, ' ', details, ' ', occurred_at)), ?)"
-                        : "instr(lower(user_email || ' ' || action || ' ' || details || ' ' || occurred_at), ?)"))) {
+                        : "instr(lower(user_email || ' ' || action || ' ' || details || ' ' || occurred_at), ?)", owner == null ? "" : "AND user_email = ?"))) {
             statement.setString(1, search == null ? "" : search.trim().toLowerCase(Locale.ROOT));
-            statement.setString(2, owner);
-            statement.setInt(3, limit);
-            statement.setInt(4, offset);
+            int parameter = 2;
+            if (owner != null) statement.setString(parameter++, owner);
+            statement.setInt(parameter++, limit);
+            statement.setInt(parameter, offset);
             try (ResultSet result = statement.executeQuery()) {
                 while (result.next()) {
                     entries.add(new ActivityLog(result.getLong("id"), Instant.parse(result.getString("occurred_at")),
@@ -189,10 +219,11 @@ public class DatabaseManager implements AutoCloseable {
 
     public synchronized void ensureAdminUser(String email, String password) throws SQLException {
         try (PreparedStatement statement = connection.prepareStatement(
-                mysql ? "INSERT INTO users(email, password) VALUES (?, ?) ON DUPLICATE KEY UPDATE email = email"
-                        : "INSERT INTO users(email, password) VALUES (?, ?) ON CONFLICT(email) DO NOTHING")) {
+                mysql ? "INSERT INTO users(email, password, role) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE email = email"
+                        : "INSERT INTO users(email, password, role) VALUES (?, ?, ?) ON CONFLICT(email) DO NOTHING")) {
             statement.setString(1, email);
             statement.setString(2, password);
+            statement.setString(3, AccessPolicy.reservedAdmin(email) ? "ADMIN" : "USER");
             statement.executeUpdate();
         }
     }
@@ -228,6 +259,20 @@ public class DatabaseManager implements AutoCloseable {
                 return result.next();
             }
         }
+    }
+
+    /** Call only after the API has verified the password or a password-reset code. */
+    synchronized void rememberCloudAccount(String email, String password, String url) throws SQLException {
+        inTransaction(() -> {
+            sync.link(email, url); // Reject a different server before changing any local credentials.
+            try (PreparedStatement s = connection.prepareStatement(mysql
+                    ? "INSERT INTO users(email,password) VALUES (?,?) ON DUPLICATE KEY UPDATE password=VALUES(password)"
+                    : "INSERT INTO users(email,password) VALUES (?,?) ON CONFLICT(email) DO UPDATE SET password=excluded.password")) {
+                s.setString(1, email); s.setString(2, Passwords.hash(password)); s.executeUpdate();
+            }
+            recordActivity(email, "Cloud account verified", "Saved verified account access for offline sign-in on this device.");
+            return null;
+        });
     }
 
     synchronized boolean reservePasswordReset(String email, String hash, long now) throws SQLException {
