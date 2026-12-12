@@ -47,10 +47,9 @@ final class GmailEmailSender implements ResetEmailSender {
     static Properties smtpProperties() {
         Properties props = new Properties();
         props.setProperty("mail.smtp.host", "smtp.gmail.com");
-        props.setProperty("mail.smtp.port", "587");
+        props.setProperty("mail.smtp.port", "465");
         props.setProperty("mail.smtp.auth", "true");
-        props.setProperty("mail.smtp.starttls.enable", "true");
-        props.setProperty("mail.smtp.starttls.required", "true");
+        props.setProperty("mail.smtp.ssl.enable", "true");
         props.setProperty("mail.smtp.ssl.checkserveridentity", "true");
         props.setProperty("mail.smtp.connectiontimeout", "15000");
         props.setProperty("mail.smtp.timeout", "15000");
@@ -78,7 +77,7 @@ final class GmailEmailSender implements ResetEmailSender {
         Session session = Session.getInstance(smtpProperties());
         try (var transport = session.getTransport("smtp")) {
             MimeMessage message = message(session, settings.address(), recipient, code);
-            transport.connect("smtp.gmail.com", 587, settings.address(), settings.password());
+            transport.connect("smtp.gmail.com", 465, settings.address(), settings.password());
             transport.sendMessage(message, message.getAllRecipients());
         } catch (AuthenticationFailedException exception) {
             throw new PasswordResetService.ResetException(
